@@ -6,13 +6,14 @@ import type { ResolvedRailConfig } from "../config.ts";
 import { existingRealPath } from "../paths.ts";
 import { compileFilesystemPolicy, findMatchingPattern, resolveConfigPath } from "../policy.ts";
 import { asStringArray, formatError, unique } from "../util.ts";
+import { acquireSandboxLease, type SandboxLease, type SandboxManagerApi } from "./sandbox-host.ts";
 import { SandboxStaleError, type EffectivePolicy, type RailBackend, type WrappedCommand } from "./types.ts";
 
-type SandboxManagerApi = typeof import("@anthropic-ai/sandbox-runtime")["SandboxManager"];
+type LoadedSandboxManager = SandboxManagerApi & { isSupportedPlatform?(): boolean };
 
-let sandboxManagerPromise: Promise<SandboxManagerApi> | undefined;
+let sandboxManagerPromise: Promise<LoadedSandboxManager> | undefined;
 
-async function getSandboxManager(): Promise<SandboxManagerApi> {
+async function getSandboxManager(): Promise<LoadedSandboxManager> {
   sandboxManagerPromise ??= import("@anthropic-ai/sandbox-runtime").then((module) => module.SandboxManager);
   return sandboxManagerPromise;
 }
@@ -253,21 +254,31 @@ export class SeatbeltBackend implements RailBackend {
   /** The runtime config in force, and its key; what a failed applyPolicy restores. */
   private applied: SandboxRuntimeConfig | undefined;
   private appliedKey: string | undefined;
+  /** This instance's hold on the process-wide sandbox manager (sandbox-host.ts). */
+  private lease: SandboxLease | undefined;
+  private readonly loadManager: () => Promise<LoadedSandboxManager>;
+  private readonly platform: NodeJS.Platform;
+
+  /** Both options are test seams; production loads sandbox-runtime's SandboxManager on the host platform. */
+  constructor(options: { loadManager?: () => Promise<LoadedSandboxManager>; platform?: NodeJS.Platform } = {}) {
+    this.loadManager = options.loadManager ?? getSandboxManager;
+    this.platform = options.platform ?? process.platform;
+  }
 
   async supported(): Promise<{ ok: true } | { ok: false; reason: string }> {
-    if (process.platform !== "darwin") {
-      return { ok: false, reason: `Pi Rail is only supported on macOS; current platform is ${process.platform}` };
+    if (this.platform !== "darwin") {
+      return { ok: false, reason: `Pi Rail is only supported on macOS; current platform is ${this.platform}` };
     }
-    let manager: SandboxManagerApi;
+    let manager: LoadedSandboxManager;
     try {
-      manager = await getSandboxManager();
+      manager = await this.loadManager();
     } catch (error) {
       return {
         ok: false,
         reason: `Missing @anthropic-ai/sandbox-runtime. Run npm install in the Pi Rail extension directory. (${formatError(error)})`,
       };
     }
-    if (!manager.isSupportedPlatform()) {
+    if (manager.isSupportedPlatform && !manager.isSupportedPlatform()) {
       return { ok: false, reason: "@anthropic-ai/sandbox-runtime reports that this platform is unsupported" };
     }
     this.manager = manager;
@@ -277,17 +288,18 @@ export class SeatbeltBackend implements RailBackend {
   async initialize(config: ResolvedRailConfig, ctx: ExtensionContext): Promise<void> {
     const support = await this.supported();
     if (!support.ok) throw new Error(support.reason);
-    const manager = this.manager ?? (await getSandboxManager());
     const runtime = getSeatbeltRuntimeConfig(config, ctx.cwd);
-    await manager.initialize(runtime);
-    // sandbox-runtime's state is module-wide and initialize() returns early,
-    // keeping its old config, when an earlier initialize was never reset.
-    // Setting the config explicitly makes this profile the one in force
-    // either way.
-    manager.updateConfig(runtime);
-    this.manager = manager;
+    const fixed = fixedSettings(config);
+    // A re-initialize (enableRail after a failure) must not leak its old lease.
+    this.initialized = false;
+    await this.lease?.release();
+    this.lease = undefined;
+    const loaded = this.manager;
+    // The shared host initializes sandbox-runtime for the first lessee in
+    // this process and only registers this profile for the rest.
+    this.lease = await acquireSandboxLease({ load: async () => loaded ?? (await this.loadManager()), runtime, fixed });
     this.cwd = ctx.cwd;
-    this.fixed = fixedSettings(config);
+    this.fixed = fixed;
     this.applied = runtime;
     this.appliedKey = runtimeKey(runtime);
     this.initialized = true;
@@ -295,12 +307,14 @@ export class SeatbeltBackend implements RailBackend {
 
   /**
    * Re-points the live profile (RailBackend.applyPolicy). Verified on macOS
-   * against sandbox-runtime 0.0.61 (GRANTS_PLAN phase 4): wrapWithSandbox
-   * compiles the Seatbelt profile from the module config on every wrap, and
-   * the proxy reads network.allowedDomains / deniedDomains per connection,
-   * so after updateConfig the next wrapped command sees an added or removed
-   * write root, an added denyRead / denyWrite, and the env -u list from
-   * credentials.envVars, and the next connection sees the new domain lists.
+   * against sandbox-runtime 0.0.61 (GRANTS_PLAN phase 4): every wrap compiles
+   * the Seatbelt profile from this instance's lease (passed as the per-call
+   * customConfig, see sandbox-host.ts), and the proxy reads the module
+   * config's network.allowedDomains / deniedDomains per connection, so after
+   * an update the next wrapped command sees an added or removed write root,
+   * an added denyRead / denyWrite, and the env -u list from
+   * credentials.envVars, and the next connection sees the new domain lists
+   * (as narrowed by any other rail instance in this process).
    *
    * In-flight commands: a command already running keeps the filesystem
    * profile and environment it was spawned with — Seatbelt profiles are
@@ -314,7 +328,8 @@ export class SeatbeltBackend implements RailBackend {
    * refused here.
    */
   applyPolicy(config: ResolvedRailConfig): void {
-    if (!this.initialized || !this.manager || this.cwd === undefined || !this.applied) throw new Error("Seatbelt backend is not initialized");
+    const lease = this.lease;
+    if (!this.initialized || !lease || lease.released || this.cwd === undefined || !this.applied) throw new Error("Seatbelt backend is not initialized");
     if (fixedSettings(config) !== this.fixed) {
       throw new Error("filesystem.enabled, network.enabled and the seatbelt overrides are compiled when the rail starts and apply at restart");
     }
@@ -323,10 +338,10 @@ export class SeatbeltBackend implements RailBackend {
     const key = runtimeKey(next);
     if (key === this.appliedKey) return;
     try {
-      this.manager.updateConfig(next);
+      lease.update(next);
     } catch (error) {
       try {
-        this.manager.updateConfig(this.applied);
+        lease.update(this.applied);
       } catch (restoreError) {
         throw new SandboxStaleError(`Seatbelt could not apply the new policy (${formatError(error)}) nor restore the previous one (${formatError(restoreError)})`);
       }
@@ -337,8 +352,10 @@ export class SeatbeltBackend implements RailBackend {
   }
 
   async wrapBash(command: string, cwd: string, env: Record<string, string>): Promise<WrappedCommand> {
-    if (!this.initialized || !this.manager) throw new Error("Seatbelt backend is not initialized");
-    const wrapped = await this.manager.wrapWithSandboxArgv(command, "bash");
+    const lease = this.lease;
+    if (!this.initialized || !lease || lease.released) throw new Error("Seatbelt backend is not initialized");
+    // Wrapped under this instance's own profile, never the module config.
+    const wrapped = await lease.wrap(command, "bash");
     return {
       command: wrapped.argv[0] ?? "bash",
       args: wrapped.argv.slice(1),
@@ -369,9 +386,15 @@ export class SeatbeltBackend implements RailBackend {
     };
   }
 
+  /**
+   * Releases this instance's lease. The shared manager is reset only when no
+   * other rail instance in the process holds one: a subagent child's
+   * session_shutdown must not tear the sandbox down under its parent.
+   */
   async shutdown(): Promise<void> {
-    if (!this.initialized || !this.manager) return;
     this.initialized = false;
-    await this.manager.reset();
+    const lease = this.lease;
+    this.lease = undefined;
+    await lease?.release();
   }
 }
