@@ -83,12 +83,12 @@ Commands — everything lives under `/rail`, with argument autocomplete:
 - `/rail off session`: disable until the session ends.
 - `/rail readonly` (or `ro`, or ctrl+shift+t): toggle session read-only mode — `write`/`edit` are blocked, `bash` must be reviewed (and is blocked outright if the classifier is off), and a session disposition preset denies the writing capability classes — along with any custom class that `extends` one of them or extends nothing (see [`extends`](#custom-capability-classes)). The toggle is also announced into the agent's context, so the model knows the ground rules changed.
 - ctrl+shift+r: toggle the rail off for the upcoming agent turn (it re-enables itself when the turn ends, like `/rail off`); pressing it again while armed — or while the rail is off for the session — re-enables immediately.
-- `/rail model`: the reviewer-model picker, laid out like pi's own model chooser (type to filter, `id [provider]` rows, ✓ on the active choice) with one tab per reviewer seat — **namer**, **judge**, **configurator** — switched with Tab / Shift+Tab. Each tab lists `auto` (with what it resolves to; not on the judge), `current` (the session model), `off` (namer only), then every model with configured auth. Enter sets the highlighted entry **for this session only** and keeps the picker open; a tab whose session value differs from the saved one is marked `*`. **Ctrl+S** writes every marked seat to the global config (`classifier.model`/`enabled`, `classifier.judgeModel`, `classifier.grantModel`), says what changed, and clears the marks. Esc closes, leaving the session values in force until pi restarts or a new session starts. Over RPC the picker degrades to select dialogs: seat, then model, with a "Save persistently" item in the seat list.
-- `/rail model auto|current|off|provider/model-id`: set the namer for this session. `auto` (the default) picks the best available known-good model, preferring subscription providers; `off` turns review off for the session, and picking any model turns it back on.
-- `/rail model judge current|provider/model-id`: set the judge for this session. Bare `/rail model judge` (or `judge status`) prints its setting and what it resolves to. Neither `off` nor `auto` is accepted: the judge cannot be disabled, and `auto` is the namer's cheap-model list.
+- `/rail model`: the reviewer-model picker, laid out like pi's own model chooser (type to filter, `id [provider]` rows, ✓ on the active choice) with one tab per reviewer seat — **namer**, **judge**, **configurator** — switched with Tab / Shift+Tab. Each tab lists `auto` (with what it resolves to; not on the judge), `current` (the session model), `off` (namer only), then every model with configured auth; the namer tab then lists [decision models](#decision-models-as-the-namer), badged `[provider · decision]`. Enter sets the highlighted entry **for this session only** and keeps the picker open; a tab whose session value differs from the saved one is marked `*`. **Ctrl+S** writes every marked seat to the global config (`classifier.model`/`enabled`, `classifier.judgeModel`, `classifier.grantModel`), says what changed, and clears the marks. Esc closes, leaving the session values in force until pi restarts or a new session starts. Over RPC the picker degrades to select dialogs: seat, then model, with a "Save persistently" item in the seat list.
+- `/rail model auto|current|off|provider/model-id|decision:provider/model-id`: set the namer for this session. `auto` (the default) picks the best available known-good model, preferring subscription providers, and never a decision model; `off` turns review off for the session, and picking any model turns it back on.
+- `/rail model judge current|provider/model-id`: set the judge for this session. Bare `/rail model judge` (or `judge status`) prints its setting and what it resolves to. Neither `off` nor `auto` is accepted: the judge cannot be disabled, and `auto` is the namer's cheap-model list. Decision models are refused too (see below).
 - `/rail model configurator auto|current|provider/model-id`: set the [configurator](#the-configurator) for this session; its `auto` is its own eval-derived list.
 - `/rail model save`: write this session's reviewer models to the global config — the text form of Ctrl+S.
-- `/rail model status`: print every seat's setting (unsaved session values marked), what it resolves to, and the available models.
+- `/rail model status`: print every seat's setting (unsaved session values marked), what it resolves to, and the available models and decision models.
 - `/rail eval`: check the namer and judge this session would use (see [Checking your models](#checking-your-models-rail-eval)); `/rail eval history` shows past runs without running anything, `/rail eval cancel` stops a run.
 - `/rail smoke`: run the command-containment and namer smoke tests.
 - `/rail critique [provider/model-id]`: critique the capability class definitions, the disposition table, and the content screen with Pi's current model or a specific one.
@@ -128,6 +128,40 @@ under their own `eval` role in the status page's models tab and touch nothing
 else: no telemetry, replay corpus, decision traces, or session guidance.
 Headless (`pi -p "/rail eval"`), it runs to completion and prints the report.
 It needs the classifier on and both seats resolvable, and says so otherwise.
+
+### Decision models as the namer
+
+pi's decision models — the `classifier` model type that
+`ctx.modelRegistry.classify()` calls, such as TypeSafe's Jev, OpenAI's
+`gpt-6-luna`, Copilot's, Radius', Baseten's, OpenCode's, and llama.cpp's — can
+sit in the namer seat. Pick one on the namer tab of `/rail model` or type
+`/rail model decision:<provider>/<id>`; the `decision:` prefix is part of the
+saved spec, because llama.cpp lists the same id as both a chat and a decision
+model. They are explicit picks only: no `auto` list includes them.
+
+The namer then asks one yes/no question per namer-visible capability class
+(the class definition is the question) in a single classify call, and every
+class at probability 0.5 or above becomes a label, so multi-class actions keep
+all their labels. Everything after naming — the disposition table, the judge,
+decision traces, telemetry, `/rail why`, `/rail eval` — is unchanged. It fails
+closed exactly like a failed chat namer call: an error, a missing or malformed
+answer, a class it cannot rule out (probability from 0.2 up to 0.5), or no
+class at all fails the review. Transport errors retry on the chat namer's
+schedule; an answer that does not map does not, since asking again returns the
+same probabilities. A decision namer never offers authorization evidence.
+
+The judge and the configurator stay on chat models: a judge verdict carries a
+written reason (an ask its action and risk lines) and the configurator writes
+grants, and classify returns only probabilities.
+
+### Session cost
+
+Every model call the rail makes on your account — namer, judge, configurator,
+`/rail eval`, `/rail test`, `/rail smoke`, `/rail critique` — is recorded with
+`pi.appendUsage()` as a `pi-rail` usage entry noting the seat, so pi's footer
+cost and `/session` stats include it. Recording is bookkeeping only: a failure
+to record never affects a decision. In a headless subagent child the entry
+lands in the child's own session.
 
 Rail reports are **never placed into the conversation**: pi delivers custom
 messages to the LLM as user messages, and a status or policy report is a map
@@ -998,7 +1032,8 @@ like OpenRouter, and ordered by the benchmark in `eval/RESULTS.md` within each
 provider. Models that failed the safety evals are never auto-selected. If none
 of the known-good models has configured auth, auto falls back to the session's
 current model. Set `"model"` to `"current"` or an explicit `provider/model-id`
-to opt out of auto selection. `"judgeModel"` uses the same grammar and defaults
+to opt out of auto selection, or to `"decision:provider/model-id"` for a
+[decision model](#decision-models-as-the-namer). `"judgeModel"` uses the same grammar (decision models excepted) and defaults
 to `"current"`: the judge runs rarely and on the consequential tail, so it
 should be the strong model you are already talking to, not the cheap namer.
 `/rail model` (judge tab) and `/rail model judge …` set a session value that

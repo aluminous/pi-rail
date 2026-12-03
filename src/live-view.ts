@@ -17,12 +17,22 @@ export interface RailPanelHost {
 export type RailPanelFactory = (host: RailPanelHost) => Container & { refresh(): void };
 
 /**
+ * For a panel that waits on the user's answer (the grant confirmation): pi
+ * reports it as blocked program status while it is visible. Plain panels pass
+ * none — a status page the user is merely reading blocks nothing.
+ */
+export interface RailPanelBlocked {
+  kind: "permission" | "question";
+  message: string;
+}
+
+/**
  * TUI presentation: a bordered panel docked in the editor area, exactly like
  * pi's model chooser (non-overlay custom UI). The agent keeps streaming above
  * it and content refreshes live from updateRailStatus; typing resumes when
  * it closes.
  */
-function openPanel(ctx: ExtensionContext, state: RuntimeState, kind: RailViewKind, factory: RailPanelFactory): void {
+function openPanel(ctx: ExtensionContext, state: RuntimeState, kind: RailViewKind, factory: RailPanelFactory, blocked?: RailPanelBlocked): void {
   let panel: (Container & { refresh(): void }) | undefined;
   let doneFn: ((value: undefined) => void) | undefined;
   let closed = false;
@@ -43,7 +53,7 @@ function openPanel(ctx: ExtensionContext, state: RuntimeState, kind: RailViewKin
       }
       panel = factory({ tui, theme, keybindings, done });
       return panel;
-    })
+    }, blocked ? { blocked } : undefined)
     .finally(() => {
       closed = true;
       if (state.liveView === entry) state.liveView = undefined;
@@ -142,9 +152,9 @@ export function toggleRailPanel(ctx: ExtensionContext, state: RuntimeState, kind
  * second invocation means "show me this one". False outside the TUI, as for
  * toggleRailPanel.
  */
-export function showRailPanel(ctx: ExtensionContext, state: RuntimeState, kind: RailViewKind, factory: RailPanelFactory): boolean {
+export function showRailPanel(ctx: ExtensionContext, state: RuntimeState, kind: RailViewKind, factory: RailPanelFactory, blocked?: RailPanelBlocked): boolean {
   if (ctx.mode !== "tui" || !ctx.hasUI) return false;
   state.liveView?.close();
-  openPanel(ctx, state, kind, factory);
+  openPanel(ctx, state, kind, factory, blocked);
   return true;
 }

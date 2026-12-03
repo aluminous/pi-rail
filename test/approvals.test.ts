@@ -272,3 +272,42 @@ describe("addSessionGuidance", () => {
     assert.match(state.sessionGuidance!.at(-1)!, /no 19/);
   });
 });
+
+describe("askRailApproval program status kind", () => {
+  it("reports the TUI dialog as a permission request, titled by its first line", async () => {
+    const options: unknown[] = [];
+    const ctx = {
+      hasUI: true,
+      mode: "tui",
+      ui: {
+        custom: async (_factory: unknown, opts: unknown) => {
+          options.push(opts);
+          return { approved: true };
+        },
+      },
+    } as unknown as ExtensionContext;
+    await askRailApproval(ctx, createRuntimeState(), "Rail asks for approval\nsecond line", "Allow?");
+    assert.deepEqual(options, [{ blocked: { kind: "permission", message: "Rail asks for approval" } }]);
+  });
+
+  it("marks the RPC select as a permission and the comment input as a question", async () => {
+    const kinds: Array<[string, unknown]> = [];
+    const ctx = {
+      hasUI: true,
+      mode: "rpc",
+      ui: {
+        select: async (_title: string, _labels: string[], opts?: { blockedKind?: string }) => {
+          kinds.push(["select", opts?.blockedKind]);
+          return "Deny with comment";
+        },
+        input: async (_title: string, _placeholder?: string, opts?: { blockedKind?: string }) => {
+          kinds.push(["input", opts?.blockedKind]);
+          return "too broad";
+        },
+      },
+    } as unknown as ExtensionContext;
+    const outcome = await askRailApproval(ctx, createRuntimeState(), "Rail asks for approval", "Allow?");
+    assert.deepEqual(outcome, { kind: "answered", answer: { approved: false, comment: "too broad" }, forwarded: false });
+    assert.deepEqual(kinds, [["select", "permission"], ["input", "question"]]);
+  });
+});

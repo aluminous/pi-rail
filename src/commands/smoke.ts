@@ -6,6 +6,7 @@ import { loadConfig } from "../config.ts";
 import { screenToolCall } from "../content-screen.ts";
 import { showRailView } from "../live-view.ts";
 import type { RuntimeState } from "../state.ts";
+import { railUsageRecorder } from "../usage-recording.ts";
 
 
 export function createRailSmoke(deps: {
@@ -50,7 +51,7 @@ export function createRailSmoke(deps: {
       for (const item of cases) {
         const screen = screenToolCall(item.toolName, item.input, ctx.cwd);
         try {
-          const named = await nameToolCall({ ctx, config, state: deps.state.classifier, toolName: item.toolName, input: item.input });
+          const named = await nameToolCall({ ctx, config, state: deps.state.classifier, toolName: item.toolName, input: item.input, recordUsage: railUsageRecorder(deps.state, "namer") });
           const resolution = resolveCapabilities(config, deps.state.capabilities, named.labels);
           rows.push({
             name: item.name,

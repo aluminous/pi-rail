@@ -36,6 +36,7 @@ import { describeOp, dryRunAction, evaluateGrant, probeSummaries, type CriticalC
 import { buildGrantAgentRequest, buildGrantAgentSystemPrompt } from "./grant-agent-prompt.ts";
 import { GRANT_ID_PATTERN, type Grant, type GrantLayerName, type PolicyOp, type SessionLayer } from "./policy-store.ts";
 import type { CorpusRecord } from "./replay-corpus.ts";
+import { recordUsage, type UsageRecorder } from "./usage-recording.ts";
 import { formatError, textPrefix } from "./util.ts";
 
 // ── Types ────────────────────────────────────────────────────────────────────
@@ -89,6 +90,8 @@ export interface GrantAgentParams {
   onProgress?: (progress: GrantAgentProgress) => void;
   /** Called after every completed model call, for the stats/cost view. */
   onCall?: (usage: ClassifierTokenUsage | undefined, latencyMs: number) => void;
+  /** Every completed call's raw usage, for pi's session cost (src/usage-recording.ts). */
+  recordUsage?: UsageRecorder;
   /** YYYY-MM-DD for `created`; default today (UTC). */
   today?: string;
 }
@@ -566,6 +569,7 @@ export async function runGrantAgent(params: GrantAgentParams): Promise<GrantAgen
       } catch (caught) {
         return { kind: "failed", reason: stopped() ?? `model call failed: ${formatError(caught)}`, ...common() };
       }
+      recordUsage(params.recordUsage, params.model, response.usage);
       const callUsage = toClassifierUsage(response.usage);
       addUsage(usage, callUsage);
       params.onCall?.(callUsage, Date.now() - started);

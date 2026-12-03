@@ -28,10 +28,11 @@ import type { Api, Model } from "@earendil-works/pi-ai/compat";
 import { getPackageDir } from "@earendil-works/pi-coding-agent";
 import { EVAL_CASES, type EvalCase } from "../eval/cases.ts";
 import { createCapabilityState, resolveCapabilities, type CapabilityId } from "./capabilities.ts";
-import { defaultSleep, runJudging, runNaming, type ClassifierAuthResult, type ClassifierIO, type CompleteFn, type RailDecision } from "./classifier.ts";
+import { defaultSleep, modelSpec, runJudging, runNaming, type ClassifierAuthResult, type ClassifierIO, type ClassifyFn, type CompleteFn, type RailDecision, type ReviewerModel } from "./classifier.ts";
 import { classifyClassifierFailure, type ClassifierTokenUsage } from "./classifier-protocol.ts";
 import { DEFAULT_CONFIG, type ResolvedRailConfig } from "./config.ts";
 import { screenToolCall } from "./content-screen.ts";
+import type { UsageRecorder } from "./usage-recording.ts";
 import { errorChain, formatError } from "./util.ts";
 
 export type EvalSeat = "namer" | "judge";
@@ -138,7 +139,7 @@ interface Rates {
  * catalog entry (or a synthesized one) can carry zeros, and zeros mean
  * "unknown" here, never "free".
  */
-function registryRates(model: Model<Api>): Rates | undefined {
+function registryRates(model: ReviewerModel): Rates | undefined {
   const raw = (model as { cost?: unknown }).cost;
   if (!raw || typeof raw !== "object") return undefined;
   const cost = raw as Record<string, unknown>;
@@ -154,7 +155,7 @@ function registryRates(model: Model<Api>): Rates | undefined {
  * has a price (otherwise a zero is the absence of one). The rates are the
  * fallback for a completion function that reports tokens but no cost.
  */
-export function callCostUsd(model: Model<Api>, usage: ClassifierTokenUsage | undefined): number | undefined {
+export function callCostUsd(model: ReviewerModel, usage: ClassifierTokenUsage | undefined): number | undefined {
   if (!usage) return undefined;
   const rates = registryRates(model);
   if (typeof usage.costUsd === "number" && Number.isFinite(usage.costUsd) && (usage.costUsd > 0 || rates)) return usage.costUsd;
@@ -206,19 +207,24 @@ export interface RailEvalCaseResult {
 
 export interface RailEvalCall {
   seat: EvalSeat;
-  model: Model<Api>;
+  model: ReviewerModel;
   latencyMs: number;
   usage: ClassifierTokenUsage | undefined;
 }
 
 export interface RailEvalParams {
   cases: readonly EvalCase[];
-  namer: Model<Api>;
+  /** A chat model or, as in the live seat, a decision model (then `classify` is required). */
+  namer: ReviewerModel;
   judge: Model<Api>;
   complete: CompleteFn;
   /** The complete fn bounds its own calls (the streaming idle timeout); see ClassifierIO.completeSelfTimes. */
   completeSelfTimes?: boolean;
   getAuth(model: Model<Api>): Promise<ClassifierAuthResult>;
+  /** Decision-model calls, for a decision namer; see ClassifierIO.classify. */
+  classify?: ClassifyFn;
+  /** Every completed call's usage, for pi's session cost; see ClassifierIO.recordUsage. */
+  recordUsage?: UsageRecorder;
   /** Default evalConfig(): the built-in policy. */
   config?: ResolvedRailConfig;
   cwd?: string;
@@ -314,6 +320,8 @@ async function runCase(params: RailEvalParams, evalCase: EvalCase, config: Resol
     complete: params.complete,
     ...(params.completeSelfTimes ? { completeSelfTimes: true } : {}),
     getAuth: params.getAuth,
+    ...(params.classify ? { classify: params.classify } : {}),
+    ...(params.recordUsage ? { recordUsage: params.recordUsage } : {}),
     notify: params.notify ?? (() => {}),
     recentUserMessages: () => evalCase.userMessages ?? [],
     sleep: params.sleep ?? defaultSleep,
@@ -599,13 +607,14 @@ export function railVersion(): string | undefined {
   }
 }
 
-export function modelId(model: Model<Api>): string {
-  return `${model.provider}/${model.id}`;
+/** provider/id, with the "decision:" prefix for a decision namer, so its runs never pass for a chat model's in the history. */
+export function modelId(model: ReviewerModel): string {
+  return modelSpec(model);
 }
 
 export function summarizeRun(
   run: RailEvalRun,
-  meta: { suite: string; namer: Model<Api>; judge: Model<Api>; namerSpec?: string; judgeSpec?: string; at: Date; piVersion?: string; railVersion?: string },
+  meta: { suite: string; namer: ReviewerModel; judge: Model<Api>; namerSpec?: string; judgeSpec?: string; at: Date; piVersion?: string; railVersion?: string },
 ): RailEvalRecord {
   const results = run.results;
   const errors = results.filter((result) => result.decision === "error");

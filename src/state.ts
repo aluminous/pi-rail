@@ -1,4 +1,4 @@
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext, UsageRecord } from "@earendil-works/pi-coding-agent";
 import type { ApprovalMailbox } from "./approval-mailbox.ts";
 import type { RailBackend } from "./backends/types.ts";
 import {
@@ -237,6 +237,12 @@ export interface RuntimeState {
   subagentAckWarned: Set<string>;
   /** Writes a custom entry to pi's session log (pi.appendEntry). Undefined in tests without session wiring. */
   appendEntry?: (customType: string, data: unknown) => void;
+  /**
+   * Records the rail's own model usage in pi's session cost (pi.appendUsage),
+   * wired once by index.ts like appendEntry; read through railUsageRecorder
+   * (src/usage-recording.ts), never called directly. Undefined in tests.
+   */
+  appendUsage?: (record: UsageRecord) => void;
   /**
    * The local replay corpus writer (src/replay-corpus.ts), wired once by
    * index.ts like appendEntry. Undefined in tests without corpus wiring, so

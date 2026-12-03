@@ -12,7 +12,7 @@
 import type { Api, Model } from "@earendil-works/pi-ai/compat";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { EvalCase } from "../../eval/cases.ts";
-import { classifierEnabled, type CompleteFn } from "../classifier.ts";
+import { classifierEnabled, isDecisionReviewer, resolveJudgeModel, type CompleteFn, type ReviewerModel } from "../classifier.ts";
 import { loadConfig, type ResolvedRailConfig } from "../config.ts";
 import { showRailView } from "../live-view.ts";
 import {
@@ -36,6 +36,7 @@ import { renderEvalProgress, renderEvalReport } from "../rail-eval-report.ts";
 import { resolveSeatModel, seatSpec } from "../reviewer-seats.ts";
 import { recordModelCall, type RuntimeState } from "../state.ts";
 import { streamingComplete } from "../streaming-complete.ts";
+import { railUsageRecorder } from "../usage-recording.ts";
 import { formatError } from "../util.ts";
 
 export interface EvalCommandDeps {
@@ -56,7 +57,7 @@ export interface EvalCommandDeps {
 
 interface Prepared {
   config: ResolvedRailConfig;
-  namer: Model<Api>;
+  namer: ReviewerModel;
   judge: Model<Api>;
   namerSpec: string;
   judgeSpec: string;
@@ -111,12 +112,24 @@ export function createEvalCommands(deps: EvalCommandDeps) {
       notify(ctx, `Rail eval cannot resolve the namer ("${namerSpec}"): pick one with /rail model.`, "error");
       return undefined;
     }
-    const judge = resolveSeatModel(ctx, config, state.classifier, "judge");
+    const judge = resolveJudgeModel(ctx, config, state.classifier);
     if (!judge) {
       notify(ctx, `Rail eval cannot resolve the judge ("${judgeSpec}"${judgeSpec === "current" ? ": no pi model is selected" : ""}): pick one with /rail model judge <provider/id>.`, "error");
       return undefined;
     }
     for (const [seat, model] of [["namer", namer], ["judge", judge]] as const) {
+      // A decision model's credentials are the registry's to resolve; it lists
+      // the ones that have them.
+      if (isDecisionReviewer(model)) {
+        try {
+          const available = await ctx.modelRegistry.getAvailableOfType("classifier", model.provider);
+          if (available.some((entry) => entry.id === model.id)) continue;
+          notify(ctx, `Rail eval: no credentials for the ${seat} (${modelId(model)}).`, "error");
+        } catch (error) {
+          notify(ctx, `Rail eval: could not get credentials for the ${seat} (${modelId(model)}): ${formatError(error)}.`, "error");
+        }
+        return undefined;
+      }
       try {
         const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
         if (!auth.ok || !auth.apiKey) {
@@ -172,6 +185,8 @@ export function createEvalCommands(deps: EvalCommandDeps) {
           const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
           return auth.ok ? { ok: true, apiKey: auth.apiKey, headers: auth.headers } : { ok: false, error: auth.error };
         },
+        classify: (model, context, options) => ctx.modelRegistry.classify(model, context, options),
+        recordUsage: railUsageRecorder(state, "eval"),
         config: evalConfig(timeoutMs),
         concurrency: deps.concurrency ?? DEFAULT_EVAL_CONCURRENCY,
         wallClockMs: deps.wallClockMs ?? DEFAULT_EVAL_WALL_CLOCK_MS,

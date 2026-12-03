@@ -9,6 +9,7 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { EVAL_CASES, type EvalCase } from "../eval/cases.ts";
 import { createCapabilityState, resolveCapabilities } from "../src/capabilities.ts";
+import type { DecisionModel } from "../src/classifier.ts";
 import {
   callCostUsd,
   deterministicLabel,
@@ -323,6 +324,33 @@ describe("runRailEval", () => {
     const judged = quick.filter((evalCase) => intentDisposition(evalCase) === "judge").length;
     assert.equal(calls.filter((call) => call === "namer:claude-haiku-5-5").length, 8);
     assert.equal(calls.filter((call) => call === "judge:gpt-5.6-luna").length, judged);
+  });
+
+  it("runs a decision-model namer through classify, labelled as one in the record", async () => {
+    const decision = { provider: "typesafe", id: "jev-latest", type: "classifier", api: "typesafe-system-one", cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } } as unknown as DecisionModel;
+    const reviewer = scriptedReviewer(quick);
+    const asked: string[] = [];
+    const recorded: string[] = [];
+    // Every case named as reading the project: allow under the table, never the judge.
+    const run = await runRailEval({
+      cases: quick,
+      namer: decision,
+      judge: JUDGE,
+      complete: reviewer.complete,
+      getAuth: auth,
+      classify: async (model, context) => {
+        asked.push(model.id);
+        const answers = Object.fromEntries(Object.keys(context.questions).map((id) => [id, { type: "bool" as const, probability: id === "read-project" ? 0.9 : 0.01 }]));
+        return { api: "typesafe-system-one", provider: "typesafe", model: "jev-latest", answers, stopReason: "stop", timestamp: 0, usage: { input: 50, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 51, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };
+      },
+      recordUsage: (model) => recorded.push(model.id),
+    });
+    assert.equal(asked.length, 8);
+    assert.equal(reviewer.calls.length, 0, "no chat call: the namer took the classify route and nothing escalated");
+    assert.ok(run.results.every((result) => result.labels === "read-project" && result.decision === "allow"));
+    assert.deepEqual(recorded, asked);
+    const record = summarizeRun(run, { suite: suiteId(quick), namer: decision, judge: JUDGE, at: new Date("2026-12-04T10:00:00Z") });
+    assert.equal(record.namer, "decision:typesafe/jev-latest");
   });
 });
 

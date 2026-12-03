@@ -6,6 +6,7 @@ import { loadConfig, type ResolvedRailConfig } from "../config.ts";
 import { showRailView } from "../live-view.ts";
 import { getPersistentConfigPath } from "../persistent-settings.ts";
 import { syncCapabilityPreset, type RuntimeState } from "../state.ts";
+import { railUsageRecorder, recordUsage } from "../usage-recording.ts";
 import { formatError } from "../util.ts";
 
 const CRITIQUE_SYSTEM_PROMPT = `You are an expert reviewer of the capability taxonomy used by a local coding agent's rail.
@@ -76,6 +77,7 @@ export function createCritiqueRunner(deps: { state: RuntimeState }) {
         { systemPrompt: CRITIQUE_SYSTEM_PROMPT, messages: [message] },
         { apiKey: auth.apiKey, headers: auth.headers, signal: ctx.signal },
       );
+      recordUsage(railUsageRecorder(state, "critique"), model, response.usage);
       if (response.stopReason === "aborted") throw new Error("critique aborted");
       const critique = response.content
         .filter((part): part is { type: "text"; text: string } => part.type === "text")

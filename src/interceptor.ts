@@ -23,6 +23,7 @@ import {
   classifierEnabled,
   isClassifierModelUnavailable,
   judgeToolCall,
+  modelSpec,
   nameToolCall,
   projectToolCall,
   resolveClassifierModel,
@@ -59,6 +60,7 @@ import {
   syncCapabilityPreset,
   type RuntimeState,
 } from "./state.ts";
+import { railUsageRecorder } from "./usage-recording.ts";
 import { textPrefix } from "./util.ts";
 
 export interface ToolCallBlock {
@@ -649,7 +651,7 @@ async function runInterceptStages(
     namerModel = describeModel(() => resolveClassifierModel(ctx, config, state.classifier));
     try {
       named = await withWorkingMessage(ctx, "Classifying...", () =>
-        nameToolCall({ ctx, config, state: state.classifier, toolName: event.toolName, input: event.input, completeFn }),
+        nameToolCall({ ctx, config, state: state.classifier, toolName: event.toolName, input: event.input, completeFn, recordUsage: railUsageRecorder(state, "namer") }),
       );
       namerLatencyMs = Math.round(performance.now() - startedAt);
       recordModelCall(state, { role: "namer", model: namerModel, latencyMs: namerLatencyMs, usage: named.tokenUsage });
@@ -689,10 +691,10 @@ async function runInterceptStages(
   });
 }
 
-function describeModel(resolve: () => { provider: string; id: string } | undefined): string | undefined {
+function describeModel(resolve: () => { provider: string; id: string; type?: string } | undefined): string | undefined {
   try {
     const model = resolve();
-    return model ? `${model.provider}/${model.id}` : undefined;
+    return model ? modelSpec(model) : undefined;
   } catch {
     return undefined;
   }
@@ -1041,6 +1043,7 @@ async function runJudgeStage(
         authorizationEvidence: params.named?.authorizationEvidence,
         recentGuardDecisions: recentDecisionsForJudge(state),
         completeFn: params.completeFn,
+        recordUsage: railUsageRecorder(state, "judge"),
       }),
     );
     const latencyMs = Math.round(performance.now() - startedAt);

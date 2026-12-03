@@ -1,7 +1,7 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Api, Model } from "@earendil-works/pi-ai/compat";
-import { classifierEnabled } from "../classifier.ts";
-import { resolveAutoClassifierModel, resolveAutoGrantModel } from "../classifier-models.ts";
+import { classifierEnabled, type DecisionModel } from "../classifier.ts";
+import { DECISION_SPEC_PREFIX, parseDecisionSpec, resolveAutoClassifierModel, resolveAutoGrantModel } from "../classifier-models.ts";
 import type { ResolvedRailConfig } from "../config.ts";
 import { loadConfig } from "../config.ts";
 import { toggleRailPanel } from "../live-view.ts";
@@ -42,8 +42,21 @@ function seatSummary(ctx: ExtensionContext, config: ResolvedRailConfig, state: R
   return `${seat}: ${spec} → ${resolved ? modelLabel(resolved) : "(unavailable)"}`;
 }
 
+/**
+ * Decision models whose provider has credentials, for the namer tab. A lookup
+ * failure lists none rather than failing the picker: the chat models are
+ * still worth showing.
+ */
+async function availableDecisionModels(ctx: ExtensionContext): Promise<DecisionModel[]> {
+  try {
+    return [...(await ctx.modelRegistry.getAvailableOfType("classifier"))];
+  } catch {
+    return [];
+  }
+}
+
 /** Every seat as the page and the RPC flow render it, from the live state. */
-function seatViews(ctx: ExtensionContext, config: ResolvedRailConfig, state: RuntimeState, models: Model<Api>[]): SeatView[] {
+function seatViews(ctx: ExtensionContext, config: ResolvedRailConfig, state: RuntimeState, models: Model<Api>[], decisionModels: readonly DecisionModel[] = []): SeatView[] {
   const currentModel = sessionModel(ctx);
   return REVIEWER_SEATS.map((seat) => ({
     seat,
@@ -57,14 +70,17 @@ function seatViews(ctx: ExtensionContext, config: ResolvedRailConfig, state: Run
       // Each seat's own auto list: the namer's cheap known-good models, the
       // configurator's eval-derived ones. The judge has no auto row.
       autoModel: seat === "configurator" ? resolveAutoGrantModel(models) : resolveAutoClassifierModel(models),
+      // seatItems lists these on the namer tab only.
+      decisionModels,
       spec: seatSpec(config, state.classifier, seat),
     }),
   }));
 }
 
 /**
- * Parses a typed value for a seat: auto/current/off as words, otherwise a
- * provider/model the registry knows. Returns the spec, or a message.
+ * Parses a typed value for a seat: auto/current/off as words, a
+ * decision:provider/model (namer only), otherwise a provider/model the
+ * registry knows. Returns the spec, or a message.
  */
 function parseSeatValue(ctx: ExtensionContext, seat: ReviewerSeat, arg: string): { value: SeatValue } | { error: string } {
   const lower = arg.toLowerCase();
@@ -73,6 +89,14 @@ function parseSeatValue(ctx: ExtensionContext, seat: ReviewerSeat, arg: string):
     if (refusal) return { error: refusal };
     if (lower === "current" && !sessionModel(ctx)) return { error: "No current Pi model is selected." };
     return { value: lower };
+  }
+  if (arg.startsWith(DECISION_SPEC_PREFIX)) {
+    const refusal = seatValueRefusal(seat, arg);
+    if (refusal) return { error: refusal };
+    const named = parseDecisionSpec(arg);
+    const model = named ? ctx.modelRegistry.findOfType("classifier", named.provider, named.id) : undefined;
+    if (!model) return { error: `Decision model not found: ${arg}` };
+    return { value: modelLabel(model) };
   }
   const slash = arg.indexOf("/");
   const model = slash > 0 ? ctx.modelRegistry.find(arg.slice(0, slash), arg.slice(slash + 1)) : undefined;
@@ -106,8 +130,9 @@ function seatStatus(ctx: ExtensionContext, config: ResolvedRailConfig, state: Ru
   return [`${seatSummary(ctx, config, state, seat)}${unsaved ? ` (this session, unsaved; saved: ${persistedSeatSpec(config, seat)})` : ""}`];
 }
 
-function statusReport(ctx: ExtensionContext, config: ResolvedRailConfig, state: RuntimeState, seats: readonly ReviewerSeat[] = REVIEWER_SEATS): string {
+function statusReport(ctx: ExtensionContext, config: ResolvedRailConfig, state: RuntimeState, seats: readonly ReviewerSeat[] = REVIEWER_SEATS, decisionModels: readonly DecisionModel[] = []): string {
   const available = ctx.modelRegistry.getAvailable().map(modelLabel).slice(0, 30);
+  const decisions = decisionModels.map(modelLabel).slice(0, 30);
   const lastDecision = lastRailDecision(state);
   const full = seats.length === REVIEWER_SEATS.length;
   return [
@@ -117,6 +142,7 @@ function statusReport(ctx: ExtensionContext, config: ResolvedRailConfig, state: 
     full && lastDecision ? `Last decision: ${lastDecision.decision} (${lastDecision.labels.join(", ")}) ${lastDecision.reason}` : undefined,
     full && state.classifier.lastError ? `Last error: ${state.classifier.lastError}` : undefined,
     ...(full ? ["", "Available models:", ...(available.length > 0 ? available.map((model) => `- ${model}`) : ["(none with configured auth)"])] : []),
+    ...(full && decisions.length > 0 ? ["", "Available decision models (namer only):", ...decisions.map((model) => `- ${model}`)] : []),
   ].filter((line): line is string => typeof line === "string").join("\n");
 }
 
@@ -127,9 +153,9 @@ function statusReport(ctx: ExtensionContext, config: ResolvedRailConfig, state: 
  * seats can be set in a row. "Save persistently" is the Ctrl+S equivalent;
  * cancel exits leaving the session values in force.
  */
-async function runSelectFlow(ctx: ExtensionContext, state: RuntimeState, config: () => ResolvedRailConfig, models: Model<Api>[], show: Show, onChange: () => void): Promise<void> {
+async function runSelectFlow(ctx: ExtensionContext, state: RuntimeState, config: () => ResolvedRailConfig, models: Model<Api>[], decisionModels: readonly DecisionModel[], show: Show, onChange: () => void): Promise<void> {
   for (;;) {
-    const views = seatViews(ctx, config(), state, models);
+    const views = seatViews(ctx, config(), state, models, decisionModels);
     const items: SelectItem<ReviewerSeat | "save">[] = views.map((view) => ({
       value: view.seat,
       label: `${view.summary}${view.unsaved ? " (unsaved)" : ""}`,
@@ -182,7 +208,7 @@ export async function runModelCommand(
   };
 
   if (arg.toLowerCase() === "save") return save(state, show);
-  if (arg.toLowerCase() === "status") return show(statusReport(ctx, config(), state));
+  if (arg.toLowerCase() === "status") return show(statusReport(ctx, config(), state, REVIEWER_SEATS, await availableDecisionModels(ctx)));
 
   // `/rail model …` keeps meaning the namer; the other seats live behind their own word.
   const seatMatch = arg.match(/^(namer|judge|configurator)(?:\s+([\s\S]*))?$/i);
@@ -197,9 +223,10 @@ export async function runModelCommand(
 
   ctx.modelRegistry.refresh();
   const models = ctx.modelRegistry.getAvailable();
+  const decisionModels = await availableDecisionModels(ctx);
   const opened = toggleRailPanel(ctx, state, "model", (host) => new ReviewerModelPage({
     ...host,
-    seats: () => seatViews(ctx, config(), state, models),
+    seats: () => seatViews(ctx, config(), state, models, decisionModels),
     pick: (seat, value) => {
       const refusal = seatValueRefusal(seat, value);
       if (refusal) return refusal;
@@ -213,6 +240,6 @@ export async function runModelCommand(
     },
   }));
   if (opened) return;
-  if (!ctx.hasUI) return show(statusReport(ctx, config(), state));
-  await runSelectFlow(ctx, state, config, models, show, onChange);
+  if (!ctx.hasUI) return show(statusReport(ctx, config(), state, REVIEWER_SEATS, decisionModels));
+  await runSelectFlow(ctx, state, config, models, decisionModels, show, onChange);
 }
