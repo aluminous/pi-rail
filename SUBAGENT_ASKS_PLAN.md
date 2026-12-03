@@ -4,24 +4,38 @@ Status: implemented (`src/approval-mailbox.ts`).
 
 ## Problem
 
-A pi-subagents child is a `pi --mode json -p` subprocess: `ctx.hasUI` is
-false, so every rail `ask` used to auto-deny with "headless session with no
-user to ask" — while the user sat one process up, in the interactive parent
-session, perfectly able to answer. The rail's policy is ask-first; a subagent
-that cannot ask is a subagent that gets denied things the user would have
-approved.
+A pi-subagents child is a headless pi session (bound in print mode, with no
+UI context): `ctx.hasUI` is false, so every rail `ask` used to auto-deny with
+"headless session with no user to ask" — while the user sat in the
+interactive parent session, perfectly able to answer. The rail's policy is
+ask-first; a subagent that cannot ask is a subagent that gets denied things
+the user would have approved.
+
+Since pi-subagents 0.90 a child is not a process of its own. A foreground
+child is an AgentSession inside the parent pi process; background children
+are sessions inside one detached runner process, which hosts many of them.
+The rail loads into each child as a pi-subagents required child extension
+(src/subagents-interop.ts), so each child session has its own rail instance.
 
 ## Options considered
 
 **File-based approval mailbox advertised via env var — chosen.**
-pi-subagents spawns children with `env: { ...process.env, ...sharedEnv }`, so
-anything the parent rail puts in its own process environment reaches every
-child and grandchild, including detached background runners — with zero
-changes to pi-subagents or pi. The parent creates a private request/reply
-inbox, advertises `dir#token` in `PI_RAIL_APPROVAL_MAILBOX`, and services
-requests through the normal approval dialog. Works at any nesting depth
-(children never create mailboxes, so all asks route to the nearest
-interactive ancestor) and with any pi-subagents version.
+Anything the parent rail puts in its own process environment reaches every
+child: a foreground child shares the parent's process and reads the same
+variable, and pi-subagents builds the background runner's environment from
+the parent's (`async-execution.js`: `process.env` minus git-routing and
+extension-binding variables), so detached children and their nested
+children see it too — with zero changes to pi-subagents or pi. The parent
+creates a private request/reply inbox, advertises `dir#token` in
+`PI_RAIL_APPROVAL_MAILBOX`, and services requests through the normal approval
+dialog. Works at any nesting depth (children never create mailboxes, so all
+asks route to the nearest interactive ancestor).
+
+A foreground child could call the parent's dialog directly, since both rail
+instances share a process; it goes through the same files instead, so there
+is one path for both kinds of child and the child's rail instance never
+touches the parent's state. The poller and the waiting child share the event
+loop, which is fine: both only poll.
 
 **Ride pi-subagents' native supervisor channel — rejected on trust model.**
 pi-subagents ≥ ~0.43 ships `contact_supervisor` / `subagent_supervisor`:
@@ -63,6 +77,14 @@ in the environment and inside request/response bodies — never in a file.
   responses/<requestId>.json          parent writes, child consumes
 ```
 
+- A request names its child by what the child session knows about itself:
+  `subagent: { agent?, label?, sessionId? }` — the agent from the
+  `<active_agent name="…"/>` tag pi-subagents puts in every child's system
+  prompt, the session name it sets to "<agent>: <task excerpt>", and the
+  session id. pi-subagents 0.90 publishes no per-child environment (the old
+  `PI_SUBAGENT_RUN_ID` / `PI_SUBAGENT_CHILD_AGENT` / `PI_SUBAGENT_CHILD_INDEX`
+  are gone, and several children share one process); `childPid` is the
+  hosting process, which for a foreground child is the parent itself.
 - All writes are atomic (`.tmp` in the same dir, then rename); readers accept
   only strict filenames, so partial reads and path traversal are impossible.
 - The child polls the response file (~250 ms) with no wall-clock timeout,
@@ -103,7 +125,10 @@ typing (pi's non-overlay custom takes focus, and Enter decides):
 - one dialog at a time, oldest first, serialized with the session's own
   approval dialogs through the state dialog lock;
 - a watchdog auto-cancels the dialog if the requesting child dies while it is
-  open, so a moot question cannot block live children queued behind it.
+  open, so a moot question cannot block live children queued behind it. A
+  child's process can outlive the child (the parent, or a runner hosting
+  others), so the request file disappearing — the child unlinks it when its
+  wait aborts — is the signal that counts.
 
 ## Accepted risks
 
@@ -118,9 +143,12 @@ typing (pi's non-overlay custom takes focus, and Enter decides):
 
 ## Lifecycle
 
-Process-lifetime, not session-lifetime: detached children outlive `/new`, so
-the mailbox survives session switches and stops only on quit or extension
-reload (`index.ts`, `session_shutdown` reasons). Start is idempotent through
+Process-lifetime, not session-lifetime: background children outlive `/new`,
+so the mailbox survives session switches and stops only on quit or extension
+reload (`index.ts`, `session_shutdown` reasons). A child's rail instance also
+sees `session_shutdown` with reason "quit" when the child ends, but it never
+started a mailbox (no UI), so it has none to stop and leaves the parent's
+alone. Start is idempotent through
 a module-global slot; `stop()` restores any shadowed outer env value, so an
 interactive pi launched inside another rail session hands the channel back on
 exit.

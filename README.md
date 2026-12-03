@@ -1094,8 +1094,8 @@ list:
   `npm_config__auth*`, `NPM_CONFIG__AUTH*`.
 - `PI_RAIL_APPROVAL_MAILBOX` — the [approval mailbox](#forwarded-asks-the-approval-mailbox)
   channel token. Subagent children get it from the pi process's own
-  environment, never through bash; a sandboxed command holding it could forge
-  an approval.
+  environment (the parent's, or the runner's, which inherits it), never
+  through bash; a sandboxed command holding it could forge an approval.
 - `RIPGREP_CONFIG_PATH` — rg reads extra flags from that file, and a
   `--pre <program>` there would get past the built-in rg flags allowlist.
 
@@ -1203,17 +1203,21 @@ authorization process.
 
 ### Forwarded asks: the approval mailbox
 
-A pi-subagents child is headless, but the user is one process up. Every
-interactive rail session runs an approval mailbox — a private file
+A pi-subagents child is headless, but the user is in the parent session.
+Every interactive rail session runs an approval mailbox — a private file
 request/reply inbox under the agent dir — and advertises it in the process
-environment, which pi-subagents children (and grandchildren) inherit. When a
-child rail hits an `ask`, it writes a request and blocks its tool call until
-you answer the normal approval dialog in the parent session, labeled with the
-subagent's identity ("Rail approval — subagent researcher"). Allow/deny and
-any comment flow back to the child; deny comments become the child's session
-guidance exactly as if the dialog had been local. Asks route to the nearest
-interactive ancestor at any nesting depth, and detached background children
-keep working across `/new` (the mailbox is process-lifetime).
+environment. A foreground child is a session inside the parent pi process and
+reads that very environment; background children run in a detached runner
+process that pi-subagents starts with the parent's environment. When a child
+rail hits an `ask`, it writes a request and blocks its tool call until you
+answer the normal approval dialog in the parent session, labeled with the
+subagent's identity ("Rail approval — subagent researcher", plus the child
+session's name, which pi-subagents sets to the agent and the start of its
+task). Allow/deny and any comment flow back to the child; deny comments
+become the child's session guidance exactly as if the dialog had been local.
+Asks route to the nearest interactive ancestor at any nesting depth, and
+background children keep working across `/new` (the mailbox is
+process-lifetime).
 
 Design properties worth knowing:
 
@@ -1246,23 +1250,63 @@ remains viable for clients that drive pi over the protocol (see
 
 The [`pi-subagents`](https://github.com/nicobailon/pi-subagents) extension
 (not affiliated; also distinct from the npm `pi-guard` package it recommends
-for bash policy) spawns children that inherit your installed extensions by
-default, so each child runs its own rail instance. Pi Rail participates in
-its acknowledgement channel both ways:
+for bash policy) is supported from 0.90 on. Its children are pi sessions, not
+processes: a foreground child runs inside the parent pi process and never
+loads ambient extensions, and background children (the default) run inside
+one detached runner process.
 
-- **As a child**, when the rail is enforcing it emits
-  `subagent:acknowledge-extension` (id `pi-rail`) so the run status records
-  that the child was on the rail. The pre-rename id `pi-extension-guard` is
-  still accepted parent-side, so a new parent does not mistake an older child
-  for one that ran without the rail.
-- **As the parent**, it inspects `subagent`/`subagent_wait` results and warns
-  once per finished child that never acknowledged — that child ran
-  without the rail. Common causes: the agent profile declares `extensions:`
-  frontmatter, `subagents.defaultExtensions` is set, a capability ceiling
-  passes `--no-extensions`, the agent is an external-CLI runner, or the
-  rail was loaded via `pi -ne -e` and is not in ambient settings.
+- **Every native child runs the rail.** At session start the rail registers
+  itself as a pi-subagents *required child extension* for the session, so
+  each native child — foreground, background, nested, resumed — loads its own
+  rail instance, whatever the agent's `extensions:` frontmatter or
+  `subagents.defaultExtensions` say. If the registration fails (another
+  extension already holds this session's registration, or a future
+  pi-subagents changes the registry), the rail says so at startup; add the
+  rail's `index.ts` to `subagents.defaultSubagentOnlyExtensions` in your pi
+  settings instead.
+- **External runners** (external CLI agents, external jobs, machine
+  placements) cannot load extensions at all. By default they run without the
+  rail and the parent warns when one finishes. Set
+  `"subagents": { "requireForAllRunners": true }` in rail config to have
+  pi-subagents refuse such launches outright.
+- **Several rail instances share one process.** A foreground child's rail
+  lives next to the parent's, and the runner holds one per background child.
+  They share sandbox-runtime's process-global manager: it starts with the
+  first instance and resets with the last, and every command is wrapped with
+  its own instance's filesystem and environment policy (a child in a worktree
+  keeps its own write roots). The network proxy is shared, so while
+  instances with different domain lists are live, each gets only the hosts
+  all of them allow. Instances whose restart-only settings differ
+  (`filesystem.enabled`, `network.enabled`, `seatbelt`) cannot share it: the
+  later one's bash stays blocked.
+- **Workflow launches are reviewed.** Before each workflow child, pi-subagents
+  makes a nested `subagent_launch` call listing the shell commands it will
+  run on this machine after the child finishes (`gate`, `acceptance.verify`)
+  and the output file it will write. pi-subagents runs those commands itself,
+  **not sandboxed**, so the rail reviews each one as the command the shell
+  effectively runs (`cd <cwd> && export <env> && <command>`) with nothing
+  allowed on the strength of the sandbox: the allowlist never allows, an
+  unlabelled command is not passed through when the classifier is off, and a
+  namer failure blocks even with `failClosed: false`. Your deterministic rules
+  still match the bare command. The output path goes through the write path
+  policy. The first part that is denied blocks the whole launch, naming that
+  command or path; approval dialogs and `/rail explain` traces name the
+  child's agent, its task, and every command. A launch with no commands and
+  no output file passes without a model call — the child runs under its own
+  rail.
+- **Acknowledgement.** Whenever the rail is enforcing it emits
+  `subagent:acknowledge-extension` (id `pi-rail`) on its session's event bus;
+  in a child, pi-subagents reports it back to the parent. The parent checks
+  finished children in `subagent` results, `subagent:async-complete` events,
+  and the wait tool's completions (`bg_wait`, under whatever name it is
+  configured; looked up in the run's `status.json`), and warns once per child
+  that carries launch evidence but no acknowledgement — that child ran
+  without the rail. Results that carry no extension data at all (a
+  workflow's awaited background children) are not judged either way.
 
-Both channels are best-effort observability, never enforcement.
+The acknowledgement and the warning are best-effort observability; the
+registration, the shared sandbox and the launch review are enforcement and
+fail closed.
 
 ## Decision telemetry
 
