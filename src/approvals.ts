@@ -190,19 +190,26 @@ async function presentDialog(
           onCancelHandle: options.onCancelHandle,
           offerGeneralise,
         }),
+      // Custom components report no program status unless asked (they also
+      // host non-blocking UI); this one is a permission request, like
+      // confirm(). The message is the title's first line, as pi's own
+      // dialogs report it.
+      { blocked: { kind: "permission", message: textPrefix(title.split("\n")[0]!.trim(), 80) } },
     );
     return answer ?? { approved: false };
   }
   // RPC clients answer per-request by id, and get no cancel handle: a
   // forwarded ask serviced by an RPC parent stays open until answered.
   const labels: string[] = offerGeneralise ? [OPTION_LABELS[0], OPTION_LABELS[1], GENERALISE_LABEL, OPTION_LABELS[2], OPTION_LABELS[3]] : [...OPTION_LABELS];
-  const picked = await ctx.ui.select(`${title}\n\n${message}`, labels);
+  // select() reports "question" by default; this one approves an action.
+  const picked = await ctx.ui.select(`${title}\n\n${message}`, labels, { blockedKind: "permission" });
   // A dismissed select is the RPC form of Escape: stop the turn, don't deny.
   if (picked === undefined) return { approved: false, cancelled: true };
   if (picked === "Allow") return { approved: true };
   if (picked === GENERALISE_LABEL) return { approved: true, generalise: true };
   if (picked === "Allow with comment" || picked === "Deny with comment") {
-    const comment = (await ctx.ui.input("Comment for the rail (kept as session guidance)"))?.trim();
+    // The decision is already made; the comment is a plain question.
+    const comment = (await ctx.ui.input("Comment for the rail (kept as session guidance)", undefined, { blockedKind: "question" }))?.trim();
     return { approved: picked === "Allow with comment", comment: comment || undefined };
   }
   return { approved: false };

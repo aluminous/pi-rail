@@ -265,7 +265,7 @@ export function createGrantCommands(deps: GrantCommandDeps) {
       preface,
       apply: (answer, approved) => apply(ctx, report, records, answer, approved),
       discard: () => notify(ctx, `Grant ${report.grant?.id ?? ""} discarded; nothing applied.`),
-    }));
+    }), { kind: "permission", message: `Rail grant ${report.grant?.id ?? ""}`.trim() });
     if (opened) return;
     await runConfirmSelect(ctx, report, records, projectAvailable, preface);
   }
@@ -284,7 +284,7 @@ export function createGrantCommands(deps: GrantCommandDeps) {
     }
     const approved = new Set<number>();
     for (const group of sensitiveOpGroups(report.sensitive)) {
-      const choice = await ctx.ui.select(`${title}\n\nSensitive op ${group.opIndex + 1}: ${group.reasons.join("; ")}\nThis op needs its own approval.`, ["Drop this op", "Approve this op"]);
+      const choice = await ctx.ui.select(`${title}\n\nSensitive op ${group.opIndex + 1}: ${group.reasons.join("; ")}\nThis op needs its own approval.`, ["Drop this op", "Approve this op"], { blockedKind: "permission" });
       if (choice === undefined) {
         notify(ctx, `Grant ${report.grant!.id} discarded; nothing applied.`);
         return;
@@ -292,7 +292,8 @@ export function createGrantCommands(deps: GrantCommandDeps) {
       if (choice === "Approve this op") approved.add(group.opIndex);
     }
     const options = grantAnswerOptions(projectAvailable);
-    const picked = await ctx.ui.select(title, options.map((option) => option.label));
+    // Applying a grant approves every action it covers: a permission request.
+    const picked = await ctx.ui.select(title, options.map((option) => option.label), { blockedKind: "permission" });
     const answer = options.find((option) => option.label === picked)?.value;
     if (!answer || answer === "discard") {
       notify(ctx, `Grant ${report.grant!.id} discarded; nothing applied.`);
