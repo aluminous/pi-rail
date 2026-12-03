@@ -1,5 +1,6 @@
 import path from "node:path";
 import { getAgentDir, getPackageDir, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { forwardedAskSource } from "./approval-mailbox.ts";
 import { askRailApproval } from "./approvals.ts";
 import {
   capabilityName,
@@ -42,6 +43,7 @@ import { addTraceStage, type DecisionTrace } from "./decision-trace.ts";
 import { actionTarget, describeAction, INTERCEPTED_TOOLS, type InterceptedToolSpec } from "./intercepted-tools.ts";
 import { classifierExemptReadReason, decidePathAccess, denyReadMatch, normalizeUserPath, type AccessKind } from "./policy.ts";
 import { appendCorpusDecision } from "./replay-corpus.ts";
+import { describeLaunch, effectiveLaunchCommand, launchPreamble, parseSubagentLaunch, SUBAGENT_LAUNCH_TOOL, type SubagentLaunch } from "./subagent-launch.ts";
 import { appendRailTelemetry, type RailJudgeTelemetry, type UserAnswer } from "./telemetry.ts";
 import {
   recordApprovalDenied,
@@ -180,6 +182,7 @@ async function askPathApproval(params: {
     /** Corpus only: the named grant behind the deciding label. */
     grant?: string;
   };
+  review?: ReviewContext;
 }): Promise<PathApprovalResult> {
   // Memory-core capability fields for every record this dialog writes.
   const capabilityFields = params.capability
@@ -231,15 +234,17 @@ async function askPathApproval(params: {
     return { answer: "approved" };
   }
   recordApprovalRequested(params.state, params.toolName, params.kind, params.path);
+  const preamble = params.review ? `${params.review.preamble}\n\n` : "";
   const outcome = await askRailApproval(
     params.ctx,
     params.state,
-    "Rail path approval",
-    `${params.toolName} wants ${params.kind} access outside the configured roots:\n\n${params.path}\n\nReason: ${params.reason}\n\nApprove this path for this session?`,
+    params.review ? "Rail approval for a subagent launch" : "Rail path approval",
+    `${preamble}${params.review ? "pi-subagents" : params.toolName} wants ${params.kind} access outside the configured roots:\n\n${params.path}\n\nReason: ${params.reason}\n\nApprove this path for this session?`,
     {
-      forwardMeta: { toolName: params.toolName, site: "path", access: params.kind, path: params.path },
+      forwardMeta: { toolName: params.toolName, site: "path", access: params.kind, path: params.path, source: forwardedAskSource(params.ctx) },
       signal: params.ctx.signal,
-      generaliseSeed: { tool: params.toolName, input: params.input },
+      // A launch part is not a tool call the configurator could generalise.
+      ...(params.review ? {} : { generaliseSeed: { tool: params.toolName, input: params.input } }),
     },
   );
   if (outcome.kind === "unanswerable") {
@@ -379,6 +384,7 @@ async function enforcePathPolicy(
   spec: InterceptedToolSpec,
   input: Record<string, unknown>,
   trace: DecisionTrace,
+  review: ReviewContext | undefined,
 ): Promise<PathStageResult> {
   const plan = planPathPolicy(config, ctx.cwd, spec, input);
   if (plan.outcome === "skip") return { outcome: "continue", labels: [] };
@@ -420,7 +426,7 @@ async function enforcePathPolicy(
       // Whitelist read mode is an explicit narrowing by the user; keep the
       // existing per-path approval rather than routing it through read-system.
       addTraceStage(trace, "path-policy", "ask", `${step.reason} → approval`);
-      const approval = await askPathApproval({ ctx, state, kind: "read", toolName: event.toolName, input, path: step.normalizedPath, reason: step.reason, trace });
+      const approval = await askPathApproval({ ctx, state, kind: "read", toolName: event.toolName, input, path: step.normalizedPath, reason: step.reason, trace, review });
       if (approval.block) return { outcome: "block", block: approval.block };
       continue;
     }
@@ -480,6 +486,29 @@ export function classifyRead(
   const label: CapabilityId = reason.startsWith("matches allowRead") ? "read-system" : "read-project";
   addTraceStage(trace, "read-exemption", "exempt", `${reason} → ${label}`);
   return { labels: [label], needsNaming: false };
+}
+
+/**
+ * How an action reviewed on behalf of another tool call differs from a live
+ * one. Today that is subagent_launch: its host commands are run by
+ * pi-subagents directly, never through the rail's sandboxed bash.
+ */
+export interface ReviewContext {
+  /**
+   * Nothing bounds the action: no allow may rest on Seatbelt containing it
+   * (the allowlist's sandbox precondition is treated as unmet), and an action
+   * no reviewer looked at does not pass through unreviewed.
+   */
+  unsandboxed: boolean;
+  /** Leads every approval dialog: what launched the action and why it is not sandboxed. */
+  preamble: string;
+  /**
+   * The bare command the deterministic rules match, when the reviewed command
+   * carries a `cd … && export … &&` prefix for the models' benefit: a user's
+   * `kubectl *` deny must still match. Only tightening verdicts can come of
+   * it, since an unsandboxed action never takes the allowlist's allow.
+   */
+  ruleCommand?: string;
 }
 
 /** True when the Seatbelt sandbox is actually bounding what a command can reach. */
@@ -551,7 +580,7 @@ export function classifyCommand(
  * which is what constrains a named bash command — and equally a command a
  * `commands.classify` rule labelled with one of those classes.
  */
-function enforceReadOnlyMode(toolName: string, input: Record<string, unknown>, cwd: string, state: RuntimeState, config: ResolvedRailConfig, spec: InterceptedToolSpec, trace: DecisionTrace): ToolCallBlock | undefined {
+function enforceReadOnlyMode(toolName: string, input: Record<string, unknown>, cwd: string, state: RuntimeState, config: ResolvedRailConfig, spec: InterceptedToolSpec, trace: DecisionTrace, enforcing: boolean): ToolCallBlock | undefined {
   const block = (reason: string): ToolCallBlock => {
     recordPolicyBlock(state, toolName, reason);
     addTraceStage(trace, "readonly", "block", reason);
@@ -562,7 +591,7 @@ function enforceReadOnlyMode(toolName: string, input: Record<string, unknown>, c
   if (spec.access.includes("write")) return block(`${toolName} blocked: rail is in read-only mode`);
   // Scratch trace: the real allowlist stage is recorded once, in the main flow.
   const scratch: DecisionTrace = { at: 0, toolName, action: "", final: "allowed", stages: [] };
-  if (toolName === "bash" && !classifierEnabled(config, state.classifier) && classifyCommand(input, state.capabilities, config, sandboxEnforcing(state, config), scratch).needsNaming) {
+  if (toolName === "bash" && !classifierEnabled(config, state.classifier) && classifyCommand(input, state.capabilities, config, enforcing, scratch).needsNaming) {
     return block("bash blocked: rail is in read-only mode and the classifier is off, so commands cannot be reviewed for writes");
   }
   addTraceStage(trace, "readonly", "pass", toolName === "bash" ? "bash permitted pending capability review" : `${toolName} permitted in read-only mode`);
@@ -581,6 +610,7 @@ export async function interceptToolCall(
   if (!event.input || typeof event.input !== "object") return;
   const input = event.input as Record<string, unknown>;
 
+  if (event.toolName === SUBAGENT_LAUNCH_TOOL) return reviewSubagentLaunch(input, ctx, state, completeFn);
   const spec = INTERCEPTED_TOOLS[event.toolName];
   if (!spec) return;
   syncCapabilityPreset(state);
@@ -595,6 +625,102 @@ export async function interceptToolCall(
   }
 }
 
+/**
+ * pi-subagents' subagent_launch (src/subagent-launch.ts): each host command
+ * goes through the bash pipeline as the command the shell will effectively
+ * run (cd to its cwd, its env exported), and the output file through the
+ * write pipeline — deterministic rules, namer, dispositions, judge, ask —
+ * marked unsandboxed, because pi-subagents runs both on the host itself. The
+ * first part that blocks blocks the whole launch, named in the reason, and
+ * no later part is asked about. A launch with neither commands nor an output
+ * file starts only the child, which runs under its own rail, and passes with
+ * no model call.
+ *
+ * Traces: one per reviewed part (its action names the child and the part),
+ * then a summary for the launch, newest — so /rail explain opens on the
+ * summary and `explain 2…` steps through the parts.
+ */
+async function reviewSubagentLaunch(
+  input: Record<string, unknown>,
+  ctx: ExtensionContext,
+  state: RuntimeState,
+  completeFn: CompleteFn | undefined,
+): Promise<ToolCallBlock | undefined> {
+  const config = state.config!;
+  syncCapabilityPreset(state);
+  const parsed = parseSubagentLaunch(input);
+  const summary: DecisionTrace = {
+    at: Date.now(),
+    toolName: SUBAGENT_LAUNCH_TOOL,
+    action: parsed.ok ? `${SUBAGENT_LAUNCH_TOOL}: ${describeLaunch(parsed.launch)}` : SUBAGENT_LAUNCH_TOOL,
+    final: "allowed",
+    stages: [],
+  };
+  const block = (reason: string): ToolCallBlock => {
+    summary.final = "blocked";
+    return { block: true, reason };
+  };
+  try {
+    if (!parsed.ok) {
+      const reason = `subagent_launch blocked: ${parsed.reason}, so its host commands cannot be reviewed`;
+      addTraceStage(summary, "subagent-launch", "block", reason);
+      recordPolicyBlock(state, SUBAGENT_LAUNCH_TOOL, reason);
+      appendRailTelemetry(state, { kind: "block", tool: SUBAGENT_LAUNCH_TOOL, reason });
+      return block(`${reason}. Do not work around the rail; ask the user.`);
+    }
+    const launch = parsed.launch;
+    if (launch.commands.length === 0 && !launch.output) {
+      addTraceStage(summary, "subagent-launch", "allow", "no host commands and no output file: only the child starts, under its own rail");
+      return;
+    }
+    for (const part of launchParts(launch)) {
+      const spec = INTERCEPTED_TOOLS[part.toolName]!;
+      const review: ReviewContext = { unsandboxed: true, preamble: launchPreamble(launch, part.label), ...(part.ruleCommand !== undefined ? { ruleCommand: part.ruleCommand } : {}) };
+      const trace: DecisionTrace = {
+        at: Date.now(),
+        toolName: part.toolName,
+        action: `${SUBAGENT_LAUNCH_TOOL} (${describeLaunch(launch)}) · ${part.label}: ${textPrefix(part.text, 300)}`,
+        final: "allowed",
+        stages: [],
+      };
+      let result: ToolCallBlock | undefined;
+      try {
+        result = await runInterceptStages({ toolName: part.toolName, input: part.input }, ctx, state, config, spec, part.input, trace, completeFn, review);
+      } finally {
+        if (result) trace.final = "blocked";
+        recordDecisionTrace(state, trace);
+      }
+      addTraceStage(summary, "subagent-launch", result ? "block" : "allow", `${part.label}: ${textPrefix(part.text, 200)}`);
+      if (result) return block(`subagent_launch blocked (${describeLaunch(launch)}) at its ${part.label} \`${textPrefix(part.text, 200)}\`: ${result.reason}`);
+    }
+    return;
+  } finally {
+    recordDecisionTrace(state, summary);
+  }
+}
+
+interface LaunchPart {
+  label: string;
+  toolName: "bash" | "write";
+  input: Record<string, unknown>;
+  /** What the part is, as shown in traces and the block reason. */
+  text: string;
+  /** Commands only: the bare command the deterministic rules match. */
+  ruleCommand?: string;
+}
+
+function launchParts(launch: SubagentLaunch): LaunchPart[] {
+  const total = launch.commands.length;
+  const parts: LaunchPart[] = launch.commands.map((entry, index) => {
+    const command = effectiveLaunchCommand(entry, launch);
+    return { label: `host command ${index + 1}/${total}`, toolName: "bash", input: { command }, text: command, ruleCommand: entry.command };
+  });
+  // The child's output is unknown at launch, so the write is reviewed by its
+  // path alone: the path policy, and an out-of-roots ask.
+  if (launch.output) parts.push({ label: "output file", toolName: "write", input: { path: launch.output, content: "" }, text: launch.output });
+  return parts;
+}
+
 async function runInterceptStages(
   event: { toolName: string; input: unknown },
   ctx: ExtensionContext,
@@ -604,13 +730,17 @@ async function runInterceptStages(
   input: Record<string, unknown>,
   trace: DecisionTrace,
   completeFn: CompleteFn | undefined,
+  review?: ReviewContext,
 ): Promise<ToolCallBlock | undefined> {
+  // An unsandboxed action never counts as contained, whatever the backend.
+  const enforcing = review?.unsandboxed ? false : sandboxEnforcing(state, config);
+  const ruleInput = review?.ruleCommand !== undefined ? { ...input, command: review.ruleCommand } : input;
   if (state.readOnly) {
-    const denied = enforceReadOnlyMode(event.toolName, input, ctx.cwd, state, config, spec, trace);
+    const denied = enforceReadOnlyMode(event.toolName, ruleInput, ctx.cwd, state, config, spec, trace, enforcing);
     if (denied) return denied;
   }
 
-  const pathStage = await enforcePathPolicy(event, ctx, state, config, spec, input, trace);
+  const pathStage = await enforcePathPolicy(event, ctx, state, config, spec, input, trace, review);
   if (pathStage.outcome === "done") return;
   if (pathStage.outcome === "block") return pathStage.block;
 
@@ -624,7 +754,7 @@ async function runInterceptStages(
     deterministic.push(...read.labels);
     needsNaming = read.needsNaming;
   } else if (event.toolName === "bash") {
-    const command = classifyCommand(input, state.capabilities, config, sandboxEnforcing(state, config), trace);
+    const command = classifyCommand(ruleInput, state.capabilities, config, enforcing, trace);
     deterministic.push(...command.labels);
     needsNaming = command.needsNaming;
     segments = command.segments;
@@ -636,6 +766,13 @@ async function runInterceptStages(
   }
 
   const classifierOn = classifierEnabled(config, state.classifier);
+  if (needsNaming && !classifierOn && deterministic.length === 0 && review?.unsandboxed) {
+    // Live bash may pass unreviewed here because Seatbelt still bounds it.
+    // Nothing bounds a host command, so it goes to the table as unclassified
+    // (judge by default, which with the classifier off asks the user).
+    addTraceStage(trace, "namer", "skipped", "classifier disabled and no deterministic label, and the action is not sandboxed — treated as unclassified");
+    deterministic.push("unclassified");
+  }
   if (needsNaming && !classifierOn && deterministic.length === 0) {
     // Classifier off: capability mode reduces to the deterministic mappers and
     // screens, exactly like today's classifier-off behavior.
@@ -663,7 +800,7 @@ async function runInterceptStages(
         `named ${named.labels.join(", ")}${named.authorizationEvidence ? ` · evidence "${textPrefix(named.authorizationEvidence, 80)}"` : ""} (model ${namerModel ?? "unknown"}, ${namerLatencyMs}ms)`,
       );
     } catch (error) {
-      return handleNamerFailure(error, event, ctx, state, config, trace, namerModel, Math.round(performance.now() - startedAt));
+      return handleNamerFailure(error, event, ctx, state, config, trace, namerModel, Math.round(performance.now() - startedAt), review);
     }
   } else if (needsNaming && !classifierOn) {
     addTraceStage(trace, "namer", "skipped", "classifier disabled — deterministic labels only");
@@ -688,6 +825,7 @@ async function runInterceptStages(
     pathApproval: pathStage.pathApproval,
     reviewed: named !== undefined,
     segments,
+    review,
   });
 }
 
@@ -709,6 +847,7 @@ function handleNamerFailure(
   trace: DecisionTrace,
   model: string | undefined,
   latencyMs: number,
+  review?: ReviewContext,
 ): ToolCallBlock | undefined {
   // "timeout after 15000ms on openrouter/anthropic/claude-haiku-4.5 after 5
   // attempts: …" — every terminal surface says which failure, how many calls it
@@ -737,7 +876,9 @@ function handleNamerFailure(
   // Read-only mode never fails open for bash: an unreviewed command could
   // still perform sandbox-allowed writes, silently breaking the read-only
   // promise, so a naming failure must block even with failClosed disabled.
-  if (!config.classifier.failClosed && !(state.readOnly && event.toolName === "bash")) {
+  // Neither does an unsandboxed host command: failing open there would run
+  // it with no sandbox and no review at all.
+  if (!config.classifier.failClosed && !(state.readOnly && event.toolName === "bash") && !review?.unsandboxed) {
     ctx.ui.notify(`Rail classifier failed open: ${reason}`, "warning");
     return;
   }
@@ -777,6 +918,7 @@ interface EnforceParams {
   reviewed: boolean;
   /** Matched command segments, when command rules labelled the action: which grant wrote the deciding rule. */
   segments?: CommandSegmentVerdict[];
+  review?: ReviewContext;
 }
 
 /**
@@ -924,6 +1066,7 @@ async function enforceCapabilities(params: EnforceParams): Promise<ToolCallBlock
         namerLabels: params.named?.labels,
         grant,
       },
+      review: params.review,
     });
     if (grant) recordGrantDecision(state, grant);
     // askPathApproval owns the counters, telemetry, and recent event for this
@@ -943,20 +1086,23 @@ async function enforceCapabilities(params: EnforceParams): Promise<ToolCallBlock
   // action is already displayed above, so the lines add what it does and why
   // it escalated instead of restating it.
   const explanation = judge?.ask ? `What it does: ${judge.ask.action}\nWhy it's an ask: ${judge.ask.risk}` : reason;
+  const review = params.review;
   const outcome = await askRailApproval(
     ctx,
     state,
-    judge ? "Rail judge asks for approval" : "Rail asks for approval",
-    `${subject}\n\n${capabilityLine}\n\n${explanation}${evidenceLine}\n\nAllow?`,
+    review ? "Rail approval for a subagent launch" : judge ? "Rail judge asks for approval" : "Rail asks for approval",
+    `${review ? `${review.preamble}\n\n` : ""}${subject}\n\n${capabilityLine}\n\n${explanation}${evidenceLine}\n\nAllow?`,
     {
       forwardMeta: {
         toolName: event.toolName,
         site: "capability",
         labels: resolution.labels,
-        ...(event.toolName === "bash" && typeof (event.input as Record<string, unknown>).command === "string" ? { command: (event.input as Record<string, unknown>).command as string } : {}),
+        ...(!review && event.toolName === "bash" && typeof (event.input as Record<string, unknown>).command === "string" ? { command: (event.input as Record<string, unknown>).command as string } : {}),
+        source: forwardedAskSource(ctx),
       },
       signal: ctx.signal,
-      generaliseSeed: { tool: event.toolName, input: event.input as Record<string, unknown> },
+      // A launch part is not a tool call the configurator could generalise.
+      ...(review ? {} : { generaliseSeed: { tool: event.toolName, input: event.input as Record<string, unknown> } }),
     },
   );
   if (outcome.kind === "unanswerable") {

@@ -119,6 +119,11 @@ export function linkedWorktreeRoot(sessionGitDir: string, candidatePath: string)
  * checkout all anchor on the same registry and trust each other. Cached per
  * cwd: the repo a session runs in does not move mid-session, and a cwd that
  * is not a repo stays not-a-repo for trust purposes.
+ *
+ * Several rail instances can share this module in one process (pi-subagents
+ * children run as sessions in the parent or a runner). That is safe: the key
+ * is the cwd, so children in different worktrees get their own entries, and
+ * a stale "not a repo" only withholds worktree trust, which fails closed.
  */
 const sessionGitDirCache = new Map<string, string | undefined>();
 

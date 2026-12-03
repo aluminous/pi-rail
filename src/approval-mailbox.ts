@@ -4,6 +4,17 @@
 // request file and polls for the response while its tool call stays blocked;
 // the parent's poller services requests through the injected ask dialog.
 //
+// Since pi-subagents 0.90 a child is a session, not a process. A background
+// child lives in the detached runner, which inherits the parent's process.env
+// (async-execution.js builds the runner env from it, dropping only git
+// routing and extension-binding variables), so the route in the env var
+// reaches it. A foreground child lives in the parent process itself and reads
+// the very variable the parent's mailbox set; its asks go through the same
+// files to the parent's poller in the same process. Going through the files
+// rather than calling the parent's dialog directly keeps one path for both
+// kinds of child, and the child's rail instance never touches the parent's
+// state: it has no UI, so it never starts or stops a mailbox of its own.
+//
 // Unlike subagents-interop.ts ("observability, never enforcement"), this
 // module changes enforcement outcomes: a forwarded answer approves or denies
 // the child's tool call. That difference in charter is why they are separate
@@ -30,7 +41,6 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { AskOutcome, AskPresentationOptions, RailAsk } from "./approvals.ts";
 import type { AccessKind } from "./policy.ts";
 import { recordForwardedAsk, type RuntimeState } from "./state.ts";
-import { SUBAGENT_CHILD_ENV } from "./subagents-interop.ts";
 import type { RailApprovalAnswer } from "./tui/approval-dialog.ts";
 import { textPrefix } from "./util.ts";
 
@@ -65,6 +75,55 @@ export interface ForwardedAskMeta {
    * configurator then treats it as data, like any decision record.
    */
   command?: string;
+  /** Which child is asking, as far as its session can tell (forwardedAskSource). */
+  source?: ForwardedAskSource;
+}
+
+/**
+ * What a child session can say about itself. pi-subagents 0.90 publishes no
+ * per-child environment (PI_SUBAGENT_RUN_ID and friends are gone, and several
+ * children share one process), so this comes from the child's own session:
+ * the `<active_agent name="…"/>` tag pi-subagents puts in every child's
+ * system prompt, the session name it sets to "<agent>: <task excerpt>", and
+ * the session id. All optional; the parent shows what is there.
+ */
+export interface ForwardedAskSource {
+  agent?: string;
+  label?: string;
+  sessionId?: string;
+}
+
+const ACTIVE_AGENT_RE = /<active_agent name="([^"]{1,128})"\/>/;
+
+/** Never throws: a context the runner invalidated, or a session manager without a name, yields fewer fields. */
+export function forwardedAskSource(ctx: {
+  getSystemPrompt?(): string;
+  sessionManager?: { getSessionName?(): string | undefined; getSessionId?(): string };
+}): ForwardedAskSource {
+  const source: ForwardedAskSource = {};
+  try {
+    const agent = ACTIVE_AGENT_RE.exec(ctx.getSystemPrompt?.() ?? "")?.[1];
+    if (agent) source.agent = unescapeXmlAttr(agent);
+  } catch {
+    /* no prompt */
+  }
+  try {
+    const label = ctx.sessionManager?.getSessionName?.();
+    if (label) source.label = label;
+  } catch {
+    /* no session name */
+  }
+  try {
+    const sessionId = ctx.sessionManager?.getSessionId?.();
+    if (sessionId) source.sessionId = sessionId;
+  } catch {
+    /* no session id */
+  }
+  return source;
+}
+
+function unescapeXmlAttr(value: string): string {
+  return value.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&amp;/g, "&");
 }
 
 /** Longest command a request carries for the generalise seed. */
@@ -177,9 +236,10 @@ export async function forwardAskToParent(params: {
   const requestFile = path.join(route.dir, "requests", `${Date.now()}-${requestId}.json`);
   const responseFile = path.join(route.dir, "responses", `${requestId}.json`);
   const subagent: Record<string, string> = {};
-  if (env.PI_SUBAGENT_RUN_ID) subagent.runId = textPrefix(env.PI_SUBAGENT_RUN_ID, 128);
-  if (env.PI_SUBAGENT_CHILD_AGENT) subagent.agent = textPrefix(env.PI_SUBAGENT_CHILD_AGENT, 128);
-  if (env.PI_SUBAGENT_CHILD_INDEX) subagent.childIndex = textPrefix(env.PI_SUBAGENT_CHILD_INDEX, 16);
+  const source = params.meta.source;
+  if (source?.agent) subagent.agent = textPrefix(source.agent, 128);
+  if (source?.label) subagent.label = textPrefix(source.label, 200);
+  if (source?.sessionId) subagent.sessionId = textPrefix(source.sessionId, 128);
   try {
     writeAtomicJson(requestFile, {
       type: "rail-approval-request",
@@ -277,7 +337,8 @@ let liveMailbox: ApprovalMailbox | undefined;
 
 /**
  * Creates and services this process's approval mailbox. Returns undefined in
- * child or headless sessions — only the nearest interactive ancestor answers,
+ * headless sessions — every pi-subagents child (foreground or background) is
+ * one, having no UI — so only the nearest interactive ancestor answers,
  * which is what routes nested grandchildren to the one real user.
  *
  * `ask` is injected (index.ts passes askRailApproval) so this module never
@@ -290,7 +351,6 @@ export function startApprovalMailbox(params: {
   pollMs?: number;
 }): ApprovalMailbox | undefined {
   const env = params.env ?? process.env;
-  if (env[SUBAGENT_CHILD_ENV] === "1") return undefined;
   if (!contextHasUI(params.state)) return undefined;
   liveMailbox?.stop();
 
@@ -576,12 +636,18 @@ function parseRequest(file: string, token: string): ParsedRequest | "unreadable"
   if (parsed.token !== token) return "bad-token";
   if (typeof parsed.requestId !== "string" || typeof parsed.title !== "string" || typeof parsed.message !== "string") return "malformed";
   const subagent = (typeof parsed.subagent === "object" && parsed.subagent !== null ? parsed.subagent : {}) as Record<string, unknown>;
-  const agent = typeof subagent.agent === "string" ? sanitizeForDialog(textPrefix(subagent.agent, 128)) : undefined;
-  const runId = typeof subagent.runId === "string" ? sanitizeForDialog(textPrefix(subagent.runId, 128)) : undefined;
+  const agent = typeof subagent.agent === "string" && subagent.agent ? sanitizeForDialog(textPrefix(subagent.agent, 128)) : undefined;
+  const label = typeof subagent.label === "string" && subagent.label ? sanitizeForDialog(textPrefix(subagent.label, 200)).replace(/\s+/g, " ") : undefined;
+  const sessionId = typeof subagent.sessionId === "string" && subagent.sessionId ? sanitizeForDialog(textPrefix(subagent.sessionId, 128)) : undefined;
   const childPid = typeof parsed.childPid === "number" && Number.isInteger(parsed.childPid) && parsed.childPid > 0 ? parsed.childPid : undefined;
   const from = agent
-    ? `subagent ${agent}${runId ? ` (run ${runId.slice(0, 8)})` : ""}`
-    : `pi child${childPid ? ` (pid ${childPid})` : ""}`;
+    ? `subagent ${agent}${sessionId ? ` (session ${sessionId.slice(0, 8)})` : ""}`
+    : label
+      ? `subagent "${textPrefix(label, 60)}"`
+      : `pi child${childPid ? ` (pid ${childPid})` : ""}`;
+  // The session name is "<agent>: <task excerpt>"; shown whole so the user
+  // can tell two children of the same agent apart.
+  const taskLine = label ? `Child session: ${label}\n\n` : "";
   const toolName = typeof parsed.toolName === "string" ? sanitizeForDialog(textPrefix(parsed.toolName, 128)) : "tool";
   const seed = typeof parsed.command === "string" && parsed.command
     ? { tool: toolName, input: { command: textPrefix(parsed.command, SEED_COMMAND_CHARS) } }
@@ -595,6 +661,6 @@ function parseRequest(file: string, token: string): ParsedRequest | "unreadable"
     ...(seed ? { seed } : {}),
     from,
     title: `Rail approval — ${from}`,
-    message: `From ${from}, ${toolName} in a headless child:\n\n${sanitizeForDialog(textPrefix(parsed.message, 8000))}`,
+    message: `From ${from}, ${toolName} in a headless child:\n\n${taskLine}${sanitizeForDialog(textPrefix(parsed.message, 8000))}`,
   };
 }

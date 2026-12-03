@@ -14,7 +14,9 @@ export type TraceStageName =
   | "namer"
   | "capabilities"
   | "judge"
-  | "ask";
+  | "ask"
+  /** One reviewed part of a pi-subagents subagent_launch (src/interceptor.ts, reviewSubagentLaunch). */
+  | "subagent-launch";
 
 export interface DecisionTraceStage {
   stage: TraceStageName;
