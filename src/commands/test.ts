@@ -7,7 +7,7 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { capabilityName, getEffectiveDisposition, resolveCapabilities, type CapabilityId, type CapabilityResolution } from "../capabilities.ts";
 import { describeClassifierFailure } from "../classifier-protocol.ts";
-import { classifierEnabled, judgeModelSpec, judgeToolCall, nameToolCall, resolveClassifierModel, resolveJudgeModel, type CompleteFn, type NamerResult } from "../classifier.ts";
+import { classifierEnabled, judgeModelSpec, judgeToolCall, modelSpec, nameToolCall, resolveClassifierModel, resolveJudgeModel, type CompleteFn, type NamerResult } from "../classifier.ts";
 import { describeSegmentMatch, explainCommandMatch, matchedCapabilities } from "../command-allowlist.ts";
 import { loadConfig, type ResolvedRailConfig } from "../config.ts";
 import { commandRulesOf, effectiveDispositionLabel } from "../policy-store.ts";
@@ -17,6 +17,7 @@ import { exemptReadCallReason } from "../interceptor.ts";
 import { showRailView } from "../live-view.ts";
 import { decidePathAccess, denyReadMatch, type AccessKind } from "../policy.ts";
 import { recentEvents, syncCapabilityPreset, type RuntimeState } from "../state.ts";
+import { railUsageRecorder } from "../usage-recording.ts";
 
 
 export interface RailTestDeps {
@@ -62,10 +63,12 @@ export function createRailTest(deps: RailTestDeps) {
     if (plan.skip) return { lines: [`  namer: ${plan.skip}`] };
     if (!classifierEnabled(config, state.classifier)) return { lines: ["  namer: classifier disabled — would not run"] };
     const model = resolveClassifierModel(ctx, config, state.classifier);
-    const modelLabel = model ? `${model.provider}/${model.id}` : `unavailable (${state.classifier.modelOverride ?? config.classifier.model})`;
+    const modelLabel = model ? modelSpec(model) : `unavailable (${state.classifier.modelOverride ?? config.classifier.model})`;
     ctx.ui.notify(`Rail test: running a real capability naming call (${modelLabel})...`, "info");
     try {
-      const named = await nameToolCall({ ctx, config, state: state.classifier, toolName: plan.toolName, input: plan.input, completeFn: deps.completeFn });
+      // Not rail stats (a dry run touches none), but a real call on the
+      // user's account, so it counts toward the session cost.
+      const named = await nameToolCall({ ctx, config, state: state.classifier, toolName: plan.toolName, input: plan.input, completeFn: deps.completeFn, recordUsage: railUsageRecorder(state, "namer") });
       const usage = named.tokenUsage;
       const cost = usage ? `${usage.input + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0)} in / ${usage.output} out tokens` : "token usage not reported";
       return {
@@ -122,6 +125,7 @@ export function createRailTest(deps: RailTestDeps) {
         authorizationEvidence: named?.authorizationEvidence,
         recentGuardDecisions: recentEvents(state).map((event) => `${event.decision} ${event.toolName}: ${event.reason}`),
         completeFn: deps.completeFn,
+        recordUsage: railUsageRecorder(state, "judge"),
       });
       const usage = judge.tokenUsage;
       const cost = usage ? `${usage.input + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0)} in / ${usage.output} out tokens` : "token usage not reported";

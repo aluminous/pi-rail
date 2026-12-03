@@ -22,6 +22,7 @@ import { withDialogLock, type GeneraliseSeed } from "../approvals.ts";
 import { classifierEnabled, grantModelSpec, modelSpec, resolveGrantModel, type ClassifierState, type CompleteFn } from "../classifier.ts";
 import { DEFAULT_GRANT_AGENT_LIMITS, runGrantAgent, seedSubject, type GrantAgentLimits, type GrantAgentParams, type GrantAgentResult } from "../grant-agent.ts";
 import { streamingComplete } from "../streaming-complete.ts";
+import { railUsageRecorder } from "../usage-recording.ts";
 import { globalRailConfigPath, loadConfig, loadPolicyLayers, projectRailConfigPath, type ResolvedRailConfig } from "../config.ts";
 import {
   confirmationLines,
@@ -543,6 +544,7 @@ export function createGrantCommands(deps: GrantCommandDeps) {
           state.liveView?.refresh();
         },
         onCall: (usage, latencyMs) => recordModelCall(state, { role: "configurator", model: spec, latencyMs, usage }),
+        recordUsage: railUsageRecorder(state, "configurator"),
       });
     } catch (error) {
       result = { kind: "failed", reason: formatError(error), transcriptSummary: [], usage: { calls: 0, input: 0, output: 0 }, turns: view.turn };

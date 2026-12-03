@@ -42,6 +42,8 @@ export default function (pi: ExtensionAPI) {
   // Decision telemetry lands in pi's own session log as custom entries
   // (user-approved feature: rail decision records via pi.appendEntry).
   state.appendEntry = (customType, data) => pi.appendEntry(customType, data);
+  // The rail's own model calls count toward the footer cost (src/usage-recording.ts).
+  state.appendUsage = (record) => pi.appendUsage(record);
   // The replay corpus: full decision inputs, redacted, in a private local
   // store outside the session file (src/replay-corpus.ts). One writer per
   // process, so its once-per-process prune runs once; headless subagent

@@ -140,6 +140,24 @@ describe("runGrantAgent", () => {
     assert.equal(model.options[0]!.apiKey, "test-key");
   });
 
+  it("hands every completed call's raw usage to the session-cost recorder", async () => {
+    const model = scripted([
+      [{ name: "search_decisions", args: { query: "worktree" } }],
+      [{ name: "propose", args: { grant: CANDIDATE, rationale: "rung 3" } }],
+    ]);
+    const recorded: Array<{ model: string; output: number; total: number }> = [];
+    await runGrantAgent(params(model.complete, {
+      recordUsage: (used, usage) => {
+        const u = usage as { output: number; cost: { total: number } };
+        recorded.push({ model: `${used.provider}/${used.id}`, output: u.output, total: u.cost.total });
+      },
+    }));
+    assert.deepEqual(recorded, [
+      { model: "test/fake", output: 50, total: 0.001 },
+      { model: "test/fake", output: 50, total: 0.001 },
+    ]);
+  });
+
   it("keeps going when propose fails its gates, and the failures come back as an error result", async () => {
     const model = scripted([
       [{ name: "propose", args: { grant: POSITIVE_ONLY, rationale: "rung 3" } }],
