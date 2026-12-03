@@ -177,6 +177,7 @@ export interface LayerSettings {
   networkEnabled?: boolean;
   classifier?: Partial<ResolvedClassifierConfig>;
   corpusEnabled?: boolean;
+  subagentsRequireForAllRunners?: boolean;
   seatbelt?: Record<string, unknown>;
   container?: Record<string, unknown>;
 }
@@ -713,6 +714,14 @@ export function compileConfigLayer(rawConfig: Partial<RailConfig>, name: FileLay
     diagnostics.push(`Ignoring ${file}.corpus: expected an object`);
   }
 
+  if (isObject(raw.subagents)) {
+    const subagents = raw.subagents as Record<string, unknown>;
+    if (typeof subagents.requireForAllRunners === "boolean") settings.subagentsRequireForAllRunners = subagents.requireForAllRunners;
+    else if (subagents.requireForAllRunners !== undefined) diagnostics.push(`Ignoring ${file}.subagents.requireForAllRunners: expected true or false`);
+  } else if (raw.subagents !== undefined) {
+    diagnostics.push(`Ignoring ${file}.subagents: expected an object`);
+  }
+
   if (isObject(raw.seatbelt)) settings.seatbelt = { ...raw.seatbelt };
   if (isObject(raw.container)) settings.container = { ...raw.container };
 
@@ -738,6 +747,7 @@ function cloneForApply(config: ResolvedRailConfig): ResolvedRailConfig {
     capabilities: { classes: config.capabilities.classes.map((entry) => ({ ...entry })), definitions: { ...config.capabilities.definitions } },
     classifier: { ...config.classifier },
     corpus: { ...config.corpus },
+    subagents: { ...config.subagents },
     seatbelt: { ...config.seatbelt },
     container: { ...config.container },
     diagnostics: [...config.diagnostics],
@@ -958,6 +968,7 @@ export function applyLayer(base: ResolvedRailConfig, layer: PolicyLayer): Resolv
   if (settings.networkEnabled !== undefined) next.network.enabled = settings.networkEnabled;
   if (settings.classifier) next.classifier = { ...next.classifier, ...settings.classifier };
   if (settings.corpusEnabled !== undefined) next.corpus.enabled = settings.corpusEnabled;
+  if (settings.subagentsRequireForAllRunners !== undefined) next.subagents.requireForAllRunners = settings.subagentsRequireForAllRunners;
   if (settings.seatbelt) next.seatbelt = { ...next.seatbelt, ...settings.seatbelt };
   if (settings.container) next.container = { ...next.container, ...settings.container };
 

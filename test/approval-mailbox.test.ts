@@ -8,6 +8,7 @@ import {
   approvalForwardingAvailable,
   APPROVAL_MAILBOX_ENV,
   forwardAskToParent,
+  forwardedAskSource,
   MAILBOX_VERSION,
   startApprovalMailbox,
   type ApprovalMailbox,
@@ -62,11 +63,11 @@ function craftMailbox(agentDir: string, overrides?: { version?: number; heartbea
   return { dir, env: { [APPROVAL_MAILBOX_ENV]: `${dir}#test-token` } };
 }
 
-function forward(env: NodeJS.ProcessEnv, extras?: { signal?: AbortSignal; message?: string }) {
+function forward(env: NodeJS.ProcessEnv, extras?: { signal?: AbortSignal; message?: string; source?: ReturnType<typeof forwardedAskSource> }) {
   return forwardAskToParent({
     title: "Rail path approval",
     message: extras?.message ?? "write access outside the configured roots",
-    meta: { toolName: "write", site: "path", access: "write", path: "/outside/file" },
+    meta: { toolName: "write", site: "path", access: "write", path: "/outside/file", ...(extras?.source ? { source: extras.source } : {}) },
     env,
     pollMs: FAST.childPollMs,
     signal: extras?.signal,
@@ -79,11 +80,18 @@ describe("approval mailbox round trips", () => {
       const log: Array<{ title: string; message: string; options?: AskOptions }> = [];
       const { mailbox, env, state } = startMailbox({ ask: answering({ approved: true, comment: "staging ok" }, log) });
       try {
-        const result = await forward({ ...env, PI_SUBAGENT_CHILD_AGENT: "researcher", PI_SUBAGENT_RUN_ID: "run-1234567890" });
+        // What a pi-subagents 0.90 child session knows about itself.
+        const source = forwardedAskSource({
+          getSystemPrompt: () => '<active_agent name="researcher"/>\n\nYou research.',
+          sessionManager: { getSessionName: () => "researcher: Map the tests", getSessionId: () => "0199aaaa-bbbb-cccc" },
+        });
+        assert.deepEqual(source, { agent: "researcher", label: "researcher: Map the tests", sessionId: "0199aaaa-bbbb-cccc" });
+        const result = await forward(env, { source });
         assert.deepEqual(result, { ok: true, answer: { approved: true, comment: "staging ok" } });
         assert.equal(log.length, 1);
-        assert.match(log[0]!.title, /subagent researcher \(run run-1234\)/);
+        assert.match(log[0]!.title, /subagent researcher \(session 0199aaaa\)/);
         assert.match(log[0]!.message, /From subagent researcher/);
+        assert.match(log[0]!.message, /Child session: researcher: Map the tests/);
         assert.match(log[0]!.message, /write access outside the configured roots/);
         assert.equal(log[0]!.options?.defaultDeny, true, "background-popped dialogs default to Deny");
         assert.equal(typeof log[0]!.options?.onCancelHandle, "function");
@@ -281,10 +289,27 @@ describe("approval mailbox liveness", () => {
 });
 
 describe("approval mailbox lifecycle", () => {
-  it("never starts in a child or headless session", async () => {
+  it("a foreground child's rail instance in the parent process leaves the parent's mailbox alone", async () => {
     await withTempAgentDirAsync(async () => {
-      const child = startApprovalMailbox({ state: interactiveState(), ask: answering({ approved: true }), env: { PI_SUBAGENT_CHILD: "1" } });
-      assert.equal(child, undefined, "children must not shadow the root mailbox");
+      const env: NodeJS.ProcessEnv = {};
+      const parent = startApprovalMailbox({ state: interactiveState(), ask: answering({ approved: true }), env, pollMs: FAST.parentPollMs });
+      assert.ok(parent);
+      try {
+        const route = env[APPROVAL_MAILBOX_ENV];
+        // The child's session_start: same process, same env, no UI.
+        assert.equal(startApprovalMailbox({ state: createRuntimeState(), ask: answering({ approved: false }), env }), undefined);
+        assert.equal(env[APPROVAL_MAILBOX_ENV], route);
+        assert.equal(fs.existsSync(parent.dir), true);
+        // And its asks reach the parent's dialog through the same route.
+        assert.deepEqual(await forward(env), { ok: true, answer: { approved: true } });
+      } finally {
+        parent.stop();
+      }
+    });
+  });
+
+  it("never starts in a headless session, which every pi-subagents child is", async () => {
+    await withTempAgentDirAsync(async () => {
       const headless = startApprovalMailbox({ state: createRuntimeState(), ask: answering({ approved: true }), env: {} });
       assert.equal(headless, undefined, "no UI means no one to answer");
     });

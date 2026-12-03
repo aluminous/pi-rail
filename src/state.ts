@@ -235,6 +235,10 @@ export interface RuntimeState {
   availableModelSpecs: string[];
   /** Child identities (session file/transcript) already warned about running without rail acknowledgement. */
   subagentAckWarned: Set<string>;
+  /** Background subagent runs launched from this process: runId → asyncDir, for the wait tool's status lookup. Survives /new, like the runs. */
+  subagentRunDirs: Map<string, string>;
+  /** The rail's required-child-extension registration for the current session (src/subagents-interop.ts). */
+  subagentRegistration?: { dispose(): void };
   /** Writes a custom entry to pi's session log (pi.appendEntry). Undefined in tests without session wiring. */
   appendEntry?: (customType: string, data: unknown) => void;
   /**
@@ -331,6 +335,7 @@ export function createRuntimeState(): RuntimeState {
     traces: [],
     availableModelSpecs: [],
     subagentAckWarned: new Set(),
+    subagentRunDirs: new Map(),
     dialogQueue: Promise.resolve(),
     grantDecisions: {},
   } as Omit<RuntimeState, "config" | "baseConfig"> as RuntimeState;

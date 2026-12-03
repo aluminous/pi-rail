@@ -16,7 +16,13 @@ import { markPolicyApplied, restoreSessionPolicy, sessionPolicyDiagnostics } fro
 import { applyDerivedRailState } from "./src/session-replay.ts";
 import { createRuntimeState, resetSessionState, resetTurnStats } from "./src/state.ts";
 import { registerRailMessageRenderer, updateRailStatus } from "./src/status.ts";
-import { acknowledgeRailInSubagentChild, warnUnacknowledgedSubagents } from "./src/subagents-interop.ts";
+import {
+  acknowledgeRailInSubagentChild,
+  describeRegistrationFailure,
+  registerRailAsRequiredChildExtension,
+  warnUnacknowledgedSubagents,
+  watchSubagentCompletions,
+} from "./src/subagents-interop.ts";
 import { createSandboxedBashOps } from "./src/tools/bash.ts";
 import { formatError } from "./src/util.ts";
 
@@ -137,6 +143,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("tool_result", (event, ctx) => {
     warnUnacknowledgedSubagents(event, ctx, state);
   });
+  watchSubagentCompletions(pi, state);
 
   // turn_start/turn_end fire on every agent-loop iteration; per-turn stats span a whole user prompt, so reset on agent_start.
   pi.on("agent_start", (_event, ctx) => {
@@ -233,10 +240,24 @@ export default function (pi: ExtensionAPI) {
         return;
       }
 
+      // Every native pi-subagents child of this session loads the rail too,
+      // foreground ones included (src/subagents-interop.ts).
+      state.subagentRegistration?.dispose();
+      let sessionId = "";
+      try {
+        sessionId = ctx.sessionManager.getSessionId();
+      } catch {
+        // Reported below as an unusable session id.
+      }
+      const registration = registerRailAsRequiredChildExtension({ sessionId, requireForAllRunners: config.subagents.requireForAllRunners });
+      state.subagentRegistration = registration.ok ? registration : undefined;
+      if (!registration.ok) ctx.ui.notify(describeRegistrationFailure(registration.reason), "warning");
+
       try {
         await enableRail(ctx);
         ctx.ui.notify(`Rail initialized with ${state.backend?.name ?? config.backend} backend.`, "info");
-        // In a pi-subagents child, prove to the parent that the rail is enforcing here.
+        // Prove to a pi-subagents parent that the rail is enforcing here; on
+        // any other session's bus nothing listens.
         acknowledgeRailInSubagentChild(pi, state);
       } catch (error) {
         state.initialized = false;
@@ -269,8 +290,14 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("session_shutdown", async (event, ctx) => {
     // Quit and reload really end this extension instance; a session switch
-    // (/new) does not, and the mailbox deliberately survives it.
+    // (/new) does not, and the mailbox deliberately survives it. A
+    // pi-subagents child also sees "quit" while its process (the parent's,
+    // or the runner hosting other children) lives on, so nothing here acts
+    // on process exit: a child has no mailbox, and the backend releases only
+    // this instance's sandbox lease.
     const reason = (event as { reason?: string }).reason;
+    state.subagentRegistration?.dispose();
+    state.subagentRegistration = undefined;
     if (reason === "quit" || reason === "reload") {
       state.approvalMailbox?.stop();
       state.approvalMailbox = undefined;

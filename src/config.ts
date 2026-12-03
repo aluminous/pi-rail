@@ -128,6 +128,15 @@ export interface RailConfig {
   classifier?: ClassifierConfig;
   /** The local replay corpus (src/replay-corpus.ts): full decision inputs, redacted, outside the session file. */
   corpus?: { enabled?: boolean };
+  /** pi-subagents interop (src/subagents-interop.ts). */
+  subagents?: {
+    /**
+     * Refuse subagent launches that cannot load the rail at all — external
+     * CLI runners, external jobs, machine placements — instead of letting them
+     * run unguarded with only a warning afterwards. Off by default.
+     */
+    requireForAllRunners?: boolean;
+  };
   seatbelt?: Record<string, unknown>;
   container?: Record<string, unknown>;
   /** Named grants applied after this file's base keys (src/policy-store.ts); kept verbatim when moved. */
@@ -189,6 +198,7 @@ export interface ResolvedRailConfig {
   };
   classifier: ResolvedClassifierConfig;
   corpus: { enabled: boolean };
+  subagents: { requireForAllRunners: boolean };
   seatbelt: Record<string, unknown>;
   container: Record<string, unknown>;
   diagnostics: string[];
@@ -393,6 +403,9 @@ const DEFAULTS_SANS_PROVENANCE: Omit<ResolvedRailConfig, "provenance"> = {
   // On by default: replay of a policy change is only as good as the history
   // behind it, and the store is local, private (0600), and redacted.
   corpus: { enabled: true },
+  // Off: an external runner then runs without the rail and the parent warns
+  // when it finishes. On refuses such launches outright.
+  subagents: { requireForAllRunners: false },
   seatbelt: {},
   container: {},
   diagnostics: [],
