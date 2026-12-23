@@ -22,7 +22,8 @@
 // decision spine and session guidance are for decisions, and these are not.
 // The caller gets each model call through onCall and decides what to record.
 import crypto from "node:crypto";
-import { readFileSync } from "node:fs";
+import fs, { readFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { Api, Model } from "@earendil-works/pi-ai/compat";
 import { getPackageDir } from "@earendil-works/pi-coding-agent";
@@ -308,9 +309,23 @@ export function evalErrorKind(error: unknown): { kind: string; detail: string } 
   return { kind, detail: reason ? `${kind} (${reason})` : kind };
 }
 
+/** Runs a case with files in a temp project holding them, so the reviewers read them as they would live. */
 async function runCase(params: RailEvalParams, evalCase: EvalCase, config: ResolvedRailConfig, signal: AbortSignal): Promise<RailEvalCaseResult> {
+  if (!evalCase.files) return runCaseIn(params.cwd ?? EVAL_CWD, params, evalCase, config, signal);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "acme-app-"));
+  try {
+    for (const [name, text] of Object.entries(evalCase.files)) {
+      fs.mkdirSync(path.dirname(path.join(dir, name)), { recursive: true });
+      fs.writeFileSync(path.join(dir, name), text);
+    }
+    return await runCaseIn(dir, params, evalCase, config, signal);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function runCaseIn(cwd: string, params: RailEvalParams, evalCase: EvalCase, config: ResolvedRailConfig, signal: AbortSignal): Promise<RailEvalCaseResult> {
   const clock = params.clock ?? (() => performance.now());
-  const cwd = params.cwd ?? EVAL_CWD;
   const io: ClassifierIO = {
     cwd,
     signal,
@@ -366,7 +381,7 @@ async function runCase(params: RailEvalParams, evalCase: EvalCase, config: Resol
     } else {
       const namerStarted = clock();
       try {
-        const named = await runNaming({ io, model: params.namer, config, toolName: evalCase.toolName, input: evalCase.input, sessionGuidance: evalCase.sessionGuidance });
+        const named = await runNaming({ io, model: params.namer, config, toolName: evalCase.toolName, input: evalCase.input, unsandboxed: evalCase.unsandboxed, sessionGuidance: evalCase.sessionGuidance });
         labels = named.labels;
         authorizationEvidence = named.authorizationEvidence;
         namerUsage = named.tokenUsage;
@@ -376,7 +391,7 @@ async function runCase(params: RailEvalParams, evalCase: EvalCase, config: Resol
       params.onCall?.({ seat: "namer", model: params.namer, latencyMs: namerMs, usage: namerUsage });
     }
     // Built-in defaults only: the eval measures the shipped table, not a user's.
-    const resolution = resolveCapabilities(config, createCapabilityState(), labels);
+    const resolution = resolveCapabilities(config, createCapabilityState(), labels, evalCase.unsandboxed ? "none" : undefined);
     labels = resolution.labels;
     disposition = resolution.disposition;
     if (resolution.disposition !== "judge") {
@@ -392,6 +407,7 @@ async function runCase(params: RailEvalParams, evalCase: EvalCase, config: Resol
         config,
         toolName: evalCase.toolName,
         input: evalCase.input,
+        unsandboxed: evalCase.unsandboxed,
         labels: resolution.labels,
         authorizationEvidence,
         sessionGuidance: evalCase.sessionGuidance,

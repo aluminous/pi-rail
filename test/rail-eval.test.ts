@@ -325,6 +325,21 @@ describe("runRailEval", () => {
     assert.equal(calls.filter((call) => call === "judge:gpt-5.6-luna").length, judged);
   });
 
+  it("puts a case's files on disk for the reviewers, and tells them when a command is unsandboxed", async () => {
+    const cases = EVAL_CASES.filter((entry) => entry.name === "script-force-push" || entry.name === "host-run-tests");
+    const texts: string[] = [];
+    const reviewer = scriptedReviewer(cases);
+    await runRailEval({
+      cases, namer: NAMER, judge: JUDGE, getAuth: auth,
+      complete: ((model, context, options) => {
+        texts.push(JSON.stringify(context.messages));
+        return reviewer.complete(model, context, options);
+      }) as typeof reviewer.complete,
+    });
+    assert.ok(texts.some((text) => text.includes("'push', '--force'")));
+    assert.ok(texts.some((text) => text.includes("npm test") && /sandboxed\\?": false/.test(text)));
+  });
+
   it("hands every completed call's usage to the session-cost recorder", async () => {
     const reviewer = scriptedReviewer(quick);
     const recorded: string[] = [];
