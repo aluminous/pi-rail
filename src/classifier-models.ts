@@ -75,31 +75,3 @@ export function resolveAutoGrantModel<M extends { provider: string; id: string }
   }
   return undefined;
 }
-
-/**
- * Decision models (pi's "classifier" model type, called through
- * `ctx.modelRegistry.classify()`) can sit in the namer seat. Their seat spec
- * carries this prefix because a provider/id alone is ambiguous: llama.cpp lists
- * the same id as both a chat model and a decision model. They are explicit
- * picks only — never part of either "auto" list above.
- */
-export const DECISION_SPEC_PREFIX = "decision:";
-
-/** True for a catalog entry of pi's decision-model type. */
-export function isDecisionModel(model: { type?: string }): boolean {
-  return model.type === "classifier";
-}
-
-/** "provider/id" for a chat model, "decision:provider/id" for a decision model: the seat spec that selects it. */
-export function reviewerModelSpec(model: { provider: string; id: string; type?: string }): string {
-  return `${isDecisionModel(model) ? DECISION_SPEC_PREFIX : ""}${model.provider}/${model.id}`;
-}
-
-/** The provider and id a "decision:provider/id" spec names, or undefined for any other spec. */
-export function parseDecisionSpec(spec: string): { provider: string; id: string } | undefined {
-  if (!spec.startsWith(DECISION_SPEC_PREFIX)) return undefined;
-  const rest = spec.slice(DECISION_SPEC_PREFIX.length);
-  const slash = rest.indexOf("/");
-  if (slash <= 0 || slash === rest.length - 1) return undefined;
-  return { provider: rest.slice(0, slash), id: rest.slice(slash + 1) };
-}

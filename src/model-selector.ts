@@ -1,6 +1,4 @@
 import type { Api, Model } from "@earendil-works/pi-ai/compat";
-import type { DecisionModel } from "./classifier.ts";
-import { reviewerModelSpec } from "./classifier-models.ts";
 import type { ReviewerSeat, SeatValue } from "./reviewer-seats.ts";
 import type { SelectItem } from "./tui/select-list.ts";
 
@@ -14,14 +12,11 @@ export interface SeatListParams {
   currentModel?: Model<Api>;
   /** What "auto" resolves to for THIS seat (the namer and configurator lists differ). */
   autoModel?: Model<Api>;
-  /** Decision models with working credentials; listed on the namer tab only. */
-  decisionModels?: readonly DecisionModel[];
   spec: SeatValue;
 }
 
-/** The seat spec for a model: "provider/id", or "decision:provider/id" for a decision model. */
-export function modelLabel(model: { provider: string; id: string; type?: string }): string {
-  return reviewerModelSpec(model);
+export function modelLabel(model: { provider: string; id: string }): string {
+  return `${model.provider}/${model.id}`;
 }
 
 /** The explicit provider/model rows, shared by every seat but checked per seat. */
@@ -32,22 +27,6 @@ function modelItems(models: Model<Api>[], spec: SeatValue): SelectItem<SeatValue
     searchText: `${model.provider} ${model.id} ${model.name ?? ""}`,
     suffix: `[${model.provider}]`,
     description: model.name ? `Model name: ${model.name}` : undefined,
-    current: spec === modelLabel(model),
-  }));
-}
-
-/**
- * Decision-model rows, after the chat models. The "decision" badge and the
- * description set them apart: the namer calls them through classify, one
- * yes/no question per capability class, instead of a chat completion.
- */
-function decisionItems(models: readonly DecisionModel[], spec: SeatValue): SelectItem<SeatValue>[] {
-  return models.map((model) => ({
-    value: modelLabel(model),
-    label: model.id,
-    searchText: `decision classifier ${model.provider} ${model.id} ${model.name ?? ""}`,
-    suffix: `[${model.provider} · decision]`,
-    description: `Decision model${model.name ? ` ${model.name}` : ""}: names actions through classify, not chat`,
     current: spec === modelLabel(model),
   }));
 }
@@ -85,13 +64,11 @@ function namerItems(params: SeatListParams): SelectItem<SeatValue>[] {
       current: params.spec === "off",
     },
     ...modelItems(params.models, params.spec),
-    ...decisionItems(params.decisionModels ?? [], params.spec),
   ];
 }
 
 /**
- * The judge list deliberately offers neither "off" nor "auto", nor decision
- * models (its verdict carries a written reason that classify cannot give):
+ * The judge list deliberately offers neither "off" nor "auto":
  *
  * - "off" would make a `judge` disposition undecidable, and that failure is
  *   meant to stay loud rather than become a setting.

@@ -1,4 +1,3 @@
-import type { ClassifierApi, ClassifierContext, ClassifierModel, ClassifierResult } from "@earendil-works/pi-ai";
 import { complete, type Message, type Model, type Api, type ProviderHeaders } from "@earendil-works/pi-ai/compat";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
@@ -6,7 +5,6 @@ import {
   capabilityRegistryIds,
   namerRegistry,
   getEffectiveDisposition,
-  type CapabilityClass,
   type CapabilityId,
   type CapabilityState,
 } from "./capabilities.ts";
@@ -32,9 +30,8 @@ import {
   type JudgeResult,
   type NamerResult,
 } from "./classifier-protocol.ts";
-import { parseDecisionSpec, resolveAutoClassifierModel, resolveAutoGrantModel, reviewerModelSpec } from "./classifier-models.ts";
+import { resolveAutoClassifierModel, resolveAutoGrantModel } from "./classifier-models.ts";
 import { screenLexiconSummary } from "./content-screen.ts";
-import { buildDecisionNamerContext, interpretDecisionNaming } from "./decision-namer.ts";
 import { IdleTimeoutError, streamingComplete } from "./streaming-complete.ts";
 import { recordUsage, type UsageRecorder } from "./usage-recording.ts";
 import { formatError, textPrefix } from "./util.ts";
@@ -110,24 +107,6 @@ export function sessionGuidanceCount(state: ClassifierState): { count: number; l
 
 export type CompleteFn = typeof complete;
 
-/** A decision model (pi's "classifier" model type): answers classify questions, never chats. */
-export type DecisionModel = ClassifierModel<ClassifierApi>;
-
-/**
- * What the namer seat can hold: a chat model, or a decision model called
- * through classify (src/decision-namer.ts). The judge and the configurator
- * take chat models only.
- */
-export type ReviewerModel = Model<Api> | DecisionModel;
-
-/** `ctx.modelRegistry.classify`, narrowed to what the namer passes. Never rejects: failures come back as a stopReason. */
-export type ClassifyFn = (model: DecisionModel, context: ClassifierContext, options: { signal?: AbortSignal }) => Promise<ClassifierResult>;
-
-/** Narrows a namer-seat model to a decision model. */
-export function isDecisionReviewer(model: ReviewerModel): model is DecisionModel {
-  return model.type === "classifier";
-}
-
 export interface ClassifierAuthResult {
   ok: boolean;
   apiKey?: string;
@@ -154,8 +133,6 @@ export interface ClassifierIO {
    */
   completeSelfTimes?: boolean;
   getAuth(model: Model<Api>): Promise<ClassifierAuthResult>;
-  /** Decision-model calls; needed only when the namer seat holds a decision model. */
-  classify?: ClassifyFn;
   /** Every completed call's usage, for pi's session cost (src/usage-recording.ts). */
   recordUsage?: UsageRecorder;
   notify(message: string, level: "info" | "warning" | "error"): void;
@@ -168,15 +145,8 @@ function currentModel(ctx: ExtensionContext): Model<Api> | undefined {
   return ctx.model;
 }
 
-/**
- * The namer's model. Only this seat resolves "decision:provider/id" specs; on
- * the judge and the configurator such a spec finds nothing and fails loudly.
- */
-export function resolveClassifierModel(ctx: ExtensionContext, config: ResolvedRailConfig, state: ClassifierState): ReviewerModel | undefined {
-  const spec = state.modelOverride ?? config.classifier.model;
-  const decision = parseDecisionSpec(spec);
-  if (decision) return ctx.modelRegistry.findOfType("classifier", decision.provider, decision.id);
-  return resolveModelSpec(ctx, spec);
+export function resolveClassifierModel(ctx: ExtensionContext, config: ResolvedRailConfig, state: ClassifierState): Model<Api> | undefined {
+  return resolveModelSpec(ctx, state.modelOverride ?? config.classifier.model);
 }
 
 /**
@@ -275,8 +245,6 @@ export function createClassifierIO(ctx: ExtensionContext, completeFn?: CompleteF
       const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
       return auth.ok ? { ok: true, apiKey: auth.apiKey, headers: auth.headers } : { ok: false, error: auth.error };
     },
-    // The registry resolves a decision model's credentials itself.
-    classify: (model, context, options) => ctx.modelRegistry.classify(model, context, options),
     ...(recordUsageFn ? { recordUsage: recordUsageFn } : {}),
     notify: (message, level) => ctx.ui.notify(message, level),
     recentUserMessages: () => recentUserMessagesFromSession(ctx),
@@ -354,9 +322,8 @@ interface RetryBudget {
   maxAttempts: number;
 }
 
-/** The seat spec that selects `model`: "provider/id", or "decision:provider/id" for a decision model. */
-export function modelSpec(model: { provider: string; id: string; type?: string }): string {
-  return reviewerModelSpec(model);
+export function modelSpec(model: { provider: string; id: string }): string {
+  return `${model.provider}/${model.id}`;
 }
 
 /**
@@ -410,103 +377,12 @@ async function completeText<T>(params: {
       const terminal = error instanceof ClassifierModelUnavailableError || !isRetryableClassifierError(error) || attempt >= params.budget.maxAttempts;
       if (terminal) throw tagClassifierFailure(error, { attempts: attempt, maxAttempts: params.budget.maxAttempts, model: modelSpec(params.model) });
       const delayMs = classifierRetryClass(error) === "immediate" ? 0 : 250 * 4 ** delayedRetries++;
-      await announceRetry(params.io, attempt, params.budget.maxAttempts, error, delayMs);
+      params.io.notify(
+        `Rail classifier attempt ${attempt}/${params.budget.maxAttempts} failed (${retryFailureKind(error)}): ${formatError(error)}. ${delayMs > 0 ? `Retrying in ${delayMs}ms.` : "Retrying."}`,
+        "warning",
+      );
+      if (delayMs > 0) await params.io.sleep(delayMs, params.io.signal);
     }
-  }
-  throw new Error("classifier retry loop exhausted");
-}
-
-async function announceRetry(io: ClassifierIO, attempt: number, maxAttempts: number, error: unknown, delayMs: number): Promise<void> {
-  io.notify(
-    `Rail classifier attempt ${attempt}/${maxAttempts} failed (${retryFailureKind(error)}): ${formatError(error)}. ${delayMs > 0 ? `Retrying in ${delayMs}ms.` : "Retrying."}`,
-    "warning",
-  );
-  if (delayMs > 0) await io.sleep(delayMs, io.signal);
-}
-
-/**
- * One classify call with the same error surface as completeTextOnce: a missing
- * classify seam or a credential/model failure is unavailable, the total
- * deadline is retryable, a parent abort is an abort, and a provider error stop
- * becomes a thrown error the retry classification reads. classify never
- * rejects by contract, but a throw is handled the same way regardless.
- */
-async function classifyOnce(params: {
-  model: DecisionModel;
-  io: ClassifierIO;
-  context: ClassifierContext;
-  timeoutMs: number;
-  usage: ClassifierTokenUsage;
-}): Promise<ClassifierResult> {
-  const classify = params.io.classify;
-  if (!classify) throw new ClassifierModelUnavailableError(`decision model ${modelSpec(params.model)} needs the classify API, which this context does not provide`);
-  const controller = new AbortController();
-  let didTimeout = false;
-  const timeout = setTimeout(() => {
-    didTimeout = true;
-    controller.abort();
-  }, params.timeoutMs);
-  const onParentAbort = () => controller.abort();
-  params.io.signal?.addEventListener("abort", onParentAbort, { once: true });
-  try {
-    const result = await classify(params.model, params.context, { signal: controller.signal });
-    recordUsage(params.io.recordUsage, params.model, result.usage);
-    addUsage(params.usage, toClassifierUsage(result.usage));
-    if (result.stopReason === "aborted") {
-      if (didTimeout) throw new ClassifierRetryableError(`reviewer timed out after ${params.timeoutMs}ms`, params.timeoutMs);
-      throw new Error("classifier review aborted");
-    }
-    if (result.stopReason === "error") throw new Error(result.errorMessage ?? "provider returned an error with no message");
-    return result;
-  } catch (error) {
-    if (didTimeout) throw new ClassifierRetryableError(`reviewer timed out after ${params.timeoutMs}ms`, params.timeoutMs);
-    if (params.io.signal?.aborted) throw new Error("classifier review aborted");
-    if (isModelUnavailableError(error)) throw new ClassifierModelUnavailableError(formatError(error));
-    throw error;
-  } finally {
-    clearTimeout(timeout);
-    params.io.signal?.removeEventListener("abort", onParentAbort);
-  }
-}
-
-/**
- * The namer on a decision model: one classify call per attempt, answers mapped
- * to labels by interpretDecisionNaming. Transport failures retry on the chat
- * namer's schedule. A reply that does not map (a missing answer, low
- * confidence, an abstention) is terminal on the first attempt: unlike a chat
- * reply there is no feedback to send back, and asking the same question again
- * gets the same probabilities. Either way the error leaves tagged exactly as
- * completeText's do, so every caller handles it as the failed namer call it is.
- */
-async function runDecisionNaming(params: {
-  io: ClassifierIO;
-  model: DecisionModel;
-  registry: CapabilityClass[];
-  context: ClassifierContext;
-  timeoutMs: number;
-}): Promise<NamerResult> {
-  const budget: RetryBudget = { attempts: 0, maxAttempts: 5 };
-  const usage: ClassifierTokenUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-  const tag = (error: unknown) => tagClassifierFailure(error, { attempts: budget.attempts, maxAttempts: budget.maxAttempts, model: modelSpec(params.model) });
-  let delayedRetries = 0;
-  while (budget.attempts < budget.maxAttempts) {
-    budget.attempts++;
-    let result: ClassifierResult;
-    try {
-      result = await classifyOnce({ model: params.model, io: params.io, context: params.context, timeoutMs: params.timeoutMs, usage });
-    } catch (error) {
-      const terminal = error instanceof ClassifierModelUnavailableError || !isRetryableClassifierError(error) || budget.attempts >= budget.maxAttempts;
-      if (terminal) throw tag(error);
-      await announceRetry(params.io, budget.attempts, budget.maxAttempts, error, 250 * 4 ** delayedRetries++);
-      continue;
-    }
-    let labels: CapabilityId[];
-    try {
-      labels = interpretDecisionNaming(params.registry, result.answers);
-    } catch (error) {
-      throw tag(error);
-    }
-    return { labels, tokenUsage: usage, attempts: budget.attempts };
   }
   throw new Error("classifier retry loop exhausted");
 }
@@ -541,13 +417,11 @@ function addUsage(total: ClassifierTokenUsage, part: ClassifierTokenUsage | unde
 /**
  * The namer: ONE model call that labels an action against the taxonomy. The
  * injectable IO boundary is the entry point for orchestration tests and the
- * offline eval runner. A decision model in the seat takes the classify route
- * (src/decision-namer.ts) and returns the same NamerResult, so nothing
- * downstream can tell which kind of model named the action.
+ * offline eval runner.
  */
 export async function runNaming(params: {
   io: ClassifierIO;
-  model: ReviewerModel;
+  model: Model<Api>;
   config: ResolvedRailConfig;
   toolName: string;
   input: unknown;
@@ -557,20 +431,6 @@ export async function runNaming(params: {
   // Rules-only classes are not the namer's vocabulary: absent from its prompt,
   // and a label naming one is dropped at parse like any unknown id.
   const registry = namerRegistry(capabilityRegistry(params.config));
-  if (isDecisionReviewer(params.model)) {
-    return runDecisionNaming({
-      io: params.io,
-      model: params.model,
-      registry,
-      context: buildDecisionNamerContext({
-        registry,
-        projection,
-        recentUserMessages: params.io.recentUserMessages(),
-        sessionGuidance: params.sessionGuidance,
-      }),
-      timeoutMs: params.config.classifier.timeoutMs,
-    });
-  }
   const budget: RetryBudget = { attempts: 0, maxAttempts: 5 };
   const response = await completeText({
     model: params.model,

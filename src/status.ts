@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
-import { classifierEnabled, modelSpec, resolveClassifierModel } from "./classifier.ts";
+import { classifierEnabled, resolveClassifierModel } from "./classifier.ts";
 import { type ResolvedRailConfig, type StatusLineMode } from "./config.ts";
 import { anySeatUnsaved } from "./reviewer-seats.ts";
 import type { RuntimeState } from "./state.ts";
@@ -31,7 +31,7 @@ export function classifierModelLabel(ctx: ExtensionContext, config: ResolvedRail
   const spec = state.classifier.modelOverride ?? config.classifier.model;
   const model = resolveClassifierModel(ctx, config, state.classifier);
   if (!model) return `model unavailable (${spec})${unsaved}`;
-  return `${spec === "auto" ? `auto (${modelSpec(model)})` : modelSpec(model)}${unsaved}`;
+  return `${spec === "auto" ? `auto (${model.provider}/${model.id})` : `${model.provider}/${model.id}`}${unsaved}`;
 }
 
 /** In "auto" mode the statusline appears only when something needs attention: the rail is off or erroring, or a call was denied/blocked since the last user message. */

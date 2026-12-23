@@ -8,9 +8,9 @@
 // not session-policy ops: a model choice is not policy, so it is neither part
 // of the session policy snapshot nor replayed from the branch, and a new
 // session or reload starts from the config again (resetSessionState).
+import type { Api, Model } from "@earendil-works/pi-ai/compat";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { classifierEnabled, grantModelSpec, judgeModelSpec, resolveClassifierModel, resolveGrantModel, resolveJudgeModel, type ClassifierState, type ReviewerModel } from "./classifier.ts";
-import { DECISION_SPEC_PREFIX } from "./classifier-models.ts";
+import { classifierEnabled, grantModelSpec, judgeModelSpec, resolveClassifierModel, resolveGrantModel, resolveJudgeModel, type ClassifierState } from "./classifier.ts";
 import type { ResolvedRailConfig } from "./config.ts";
 import { updatePersistentClassifierSettings } from "./persistent-settings.ts";
 import type { RuntimeState } from "./state.ts";
@@ -23,8 +23,8 @@ export const REVIEWER_SEATS: readonly ReviewerSeat[] = ["namer", "judge", "confi
 export const SEAT_CONFIG_KEY = { namer: "model", judge: "judgeModel", configurator: "grantModel" } as const;
 
 /**
- * A pick for one seat: "auto" | "current" | "provider/id", or "off" and
- * "decision:provider/id" (a decision model) on the namer only. The judge takes neither "off" (a judge disposition with no
+ * A pick for one seat: "auto" | "current" | "provider/id", or "off" on the
+ * namer only. The judge takes neither "off" (a judge disposition with no
  * judge must keep failing loudly) nor "auto" (the namer's cheap-model list);
  * the configurator has no "off" because it only runs when asked.
  */
@@ -59,7 +59,7 @@ export function anySeatUnsaved(config: ResolvedRailConfig, classifier: Classifie
 }
 
 /** The model the seat would call right now, or undefined ("off", nothing resolves). */
-export function resolveSeatModel(ctx: ExtensionContext, config: ResolvedRailConfig, classifier: ClassifierState, seat: ReviewerSeat): ReviewerModel | undefined {
+export function resolveSeatModel(ctx: ExtensionContext, config: ResolvedRailConfig, classifier: ClassifierState, seat: ReviewerSeat): Model<Api> | undefined {
   if (seat === "namer") return classifierEnabled(config, classifier) ? resolveClassifierModel(ctx, config, classifier) : undefined;
   if (seat === "judge") return resolveJudgeModel(ctx, config, classifier);
   return resolveGrantModel(ctx, config, classifier);
@@ -75,13 +75,6 @@ export function seatValueRefusal(seat: ReviewerSeat, value: SeatValue): string |
   }
   if (seat === "configurator" && value === "off") {
     return "The configurator only runs when you ask it to (/rail grant), so there is nothing to turn off. Pick auto, current, or a provider/model.";
-  }
-  // A decision model answers fixed questions with probabilities. That is
-  // enough to name an action against the classes, but the judge owes a reason
-  // (and an ask its action and risk lines), and the configurator writes
-  // policy: both need a chat model.
-  if (seat !== "namer" && value.startsWith(DECISION_SPEC_PREFIX)) {
-    return `Decision models can only sit in the namer seat: the ${seat} needs a chat model that can write ${seat === "judge" ? "the reasons its verdicts carry" : "grants"}. Pick a provider/model${seat === "judge" ? " or current" : ", auto, or current"}.`;
   }
   return undefined;
 }

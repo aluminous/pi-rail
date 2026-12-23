@@ -829,7 +829,7 @@ async function runInterceptStages(
   });
 }
 
-function describeModel(resolve: () => { provider: string; id: string; type?: string } | undefined): string | undefined {
+function describeModel(resolve: () => { provider: string; id: string } | undefined): string | undefined {
   try {
     const model = resolve();
     return model ? modelSpec(model) : undefined;
