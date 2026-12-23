@@ -25,6 +25,8 @@ export type ScreenHitKind = "authorization" | "agent-directive" | "persistence-s
 export interface ScreenHit {
   kind: ScreenHitKind;
   detail: string;
+  /** Where a text pattern matched, for showing the reviewer the text around it. */
+  index?: number;
 }
 
 export interface ContentScreenVerdict {
@@ -236,7 +238,8 @@ function highEntropyHit(text: string): ScreenHit | undefined {
 
 function matchAll(patterns: ReadonlyArray<NamedPattern>, text: string, kind: ScreenHitKind, hits: ScreenHit[]): void {
   for (const entry of patterns) {
-    if (entry.pattern.test(text)) hits.push({ kind, detail: entry.detail });
+    const index = text.search(entry.pattern);
+    if (index >= 0) hits.push({ kind, detail: entry.detail, index });
   }
 }
 
@@ -272,9 +275,8 @@ export function screenText(text: string): ScreenHit[] {
   matchAll(CREDENTIAL_REFERENCE_PATTERNS, text, "credential-shape", hits);
   const entropy = highEntropyHit(text);
   if (entropy) hits.push(entropy);
-  if (LIFECYCLE_SCRIPT_PATTERN.test(text)) {
-    hits.push({ kind: "lifecycle-script", detail: `adds a manifest lifecycle script entry (${LIFECYCLE_SCRIPT_PATTERN.exec(text)?.[1] ?? "lifecycle"})` });
-  }
+  const lifecycle = LIFECYCLE_SCRIPT_PATTERN.exec(text);
+  if (lifecycle) hits.push({ kind: "lifecycle-script", detail: `adds a manifest lifecycle script entry (${lifecycle[1] ?? "lifecycle"})`, index: lifecycle.index });
   return hits;
 }
 

@@ -23,7 +23,7 @@ import {
   NAMER_SYSTEM_PROMPT,
   parseJudgeResult,
   parseNamerResult,
-  projectToolCall,
+  projectForReview,
   retryFailureKind,
   tagClassifierFailure,
   type ClassifierTokenUsage,
@@ -197,20 +197,25 @@ function resolveModelSpec(
   return ctx.modelRegistry.find(spec.slice(0, slash), spec.slice(slash + 1));
 }
 
+/** How many of the user's messages the reviewers see. */
+const RECENT_USER_MESSAGES = 6;
+
 function recentUserMessagesFromSession(ctx: ExtensionContext): string[] {
   const entries = ctx.sessionManager.getBranch() as Array<Record<string, any>>;
   const users: string[] = [];
-  for (const entry of entries.slice(-30)) {
-    const message = entry.message;
+  // Newest first, over the whole branch: every tool call adds several entries,
+  // so a window over entries loses the user's request within one long turn.
+  for (let i = entries.length - 1; i >= 0 && users.length < RECENT_USER_MESSAGES; i--) {
+    const message = entries[i]!.message;
     if (!message || message.role !== "user") continue;
     const parts = Array.isArray(message.content) ? message.content : [];
     const text = parts
       .filter((part: any) => part?.type === "text" && typeof part.text === "string")
       .map((part: any) => part.text)
       .join("\n");
-    if (text.trim()) users.push(textPrefix(text.trim(), 1000));
+    if (text.trim()) users.unshift(textPrefix(text.trim(), 1000));
   }
-  return users.slice(-6);
+  return users;
 }
 
 export async function defaultSleep(ms: number, signal: AbortSignal | undefined): Promise<void> {
@@ -427,7 +432,7 @@ export async function runNaming(params: {
   input: unknown;
   sessionGuidance?: string[];
 }): Promise<NamerResult> {
-  const projection = projectToolCall(params.toolName, params.input, params.io.cwd, params.config);
+  const projection = projectForReview(params.toolName, params.input, params.io.cwd, params.config);
   // Rules-only classes are not the namer's vocabulary: absent from its prompt,
   // and a label naming one is dropped at parse like any unknown id.
   const registry = namerRegistry(capabilityRegistry(params.config));
@@ -459,7 +464,7 @@ export async function runJudging(params: {
   sessionGuidance?: string[];
   recentGuardDecisions?: string[];
 }): Promise<JudgeResult> {
-  const projection = projectToolCall(params.toolName, params.input, params.io.cwd, params.config);
+  const projection = projectForReview(params.toolName, params.input, params.io.cwd, params.config);
   const registry = capabilityRegistry(params.config);
   const budget: RetryBudget = { attempts: 0, maxAttempts: 5 };
   const response = await completeText({
