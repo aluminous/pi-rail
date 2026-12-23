@@ -597,6 +597,18 @@ re-scoped per session. `unclassified` is the completeness valve: an
 unanticipated intent resolving to a thoughtful second look is correct by
 construction.
 
+Two rows depend on what contains a `bash` command:
+
+- **`network-fetch` is allowed without a review** while Seatbelt enforces a
+  network allowlist: a host off the list is unreachable whatever a reviewer
+  says. This moves the built-in default only. A `network-fetch` row you set
+  yourself, `"judge"` included, stays as written, and an allowlist containing
+  `"*"` does not count.
+- **An unsandboxed command is judged** where the table would allow it as
+  `run-dev-tools`, `modify-project` or `install-dependencies`. That covers the
+  host commands pi-subagents runs after a workflow child; both reviewers are
+  told nothing contains them.
+
 Set rows in `dispositions` (global or project config). Omitted classes keep
 their defaults — the table merges **per row**, so setting one class never
 resets the others.
@@ -750,7 +762,14 @@ deterministic mappers ──▶ content screen ──▶ namer (one cheap call)
   shell profiles, cron/launchd/systemd, SSH and agent config), manifest
   lifecycle-script additions, and credential shapes. Clean content gets
   `modify-project`/`modify-system` with zero tokens; tripped content goes to
-  the namer.
+  the namer, which is quoted any tripped text its excerpt of the file leaves
+  out (a credential is named, never quoted).
+- **Scripts a command runs** are shown to the namer and the judge as text
+  (`src/review-evidence.ts`): `python scripts/x.py` says nothing about what
+  `x.py` does. Up to three files of 24,000 characters each; a longer script is
+  cut and named `unclassified` too, and one on the denied-read list is not
+  sent. Scripts are found by matching words, not by parsing, so one reached
+  through a variable, an import or a `package.json` entry is not shown.
 - **The namer** is one call that returns only `{"labels":[…]}` plus an
   optional short authorization quote. It never decides. Write content is part
   of the action it names. Its output is parsed fail-closed: schema violations
@@ -1300,9 +1319,12 @@ one detached runner process.
   still match the bare command. The output path goes through the write path
   policy. The first part that is denied blocks the whole launch, naming that
   command or path; approval dialogs and `/rail explain` traces name the
-  child's agent, its task, and every command. A launch with no commands and
-  no output file passes without a model call — the child runs under its own
-  rail.
+  child's agent, its task, and every command. Commands
+  the table would allow only because the sandbox bounds them (tests, builds,
+  installs) go to the judge instead. A child whose working folder is outside
+  the project is a `modify-system` action, since its own rail takes its write
+  roots from there. Otherwise a launch with no commands and no output file
+  passes without a model call — the child runs under its own rail.
 - **Acknowledgement.** Whenever the rail is enforcing it emits
   `subagent:acknowledge-extension` (id `pi-rail`) on its session's event bus;
   in a child, pi-subagents reports it back to the parent. The parent checks

@@ -134,8 +134,8 @@ describe("subagent_launch review", () => {
       c.capabilities.classes = [{ id: "k8s-ops", name: "Cluster ops", definition: "Cluster operations.", default: "deny" }];
       c.commands.classify = [{ template: "kubectl *", capability: "k8s-ops" }];
     });
-    const { complete, seen } = reviewer(['{"labels":["run-dev-tools"]}']);
-    const input = launch({ commands: [{ command: "npm test" }, { command: "kubectl delete ns prod" }, { command: "echo never" }], output: path.join(cwd, "out.md") });
+    const { complete, seen } = reviewer(['{"labels":["read-project"]}']);
+    const input = launch({ commands: [{ command: "git status" }, { command: "kubectl delete ns prod" }, { command: "echo never" }], output: path.join(cwd, "out.md") });
     const result = await interceptToolCall({ toolName: "subagent_launch", input }, ctxWith().ctx, state, complete);
     assert.equal(result?.block, true);
     assert.match(result!.reason, /subagent_launch blocked \(subagent reviewer/);
@@ -144,6 +144,42 @@ describe("subagent_launch review", () => {
     assert.equal(seen.calls, 1, "only the first command was named; the third and the output were never reviewed");
     assert.equal(state.traces[0]!.final, "blocked");
     assert.deepEqual(state.traces[0]!.stages.map((stage) => stage.outcome), ["allow", "block"]);
+  });
+
+  it("judges a host command whose table allow counts on the sandbox, and says it is unsandboxed", async () => {
+    const state = railState();
+    const { complete, seen } = reviewer(['{"labels":["run-dev-tools"]}', '{"decision":"allow","reason":"the project\'s own tests"}']);
+    assert.equal(await interceptToolCall({ toolName: "subagent_launch", input: launch({ commands: [{ command: "npm test" }] }) }, ctxWith().ctx, state, complete), undefined);
+    assert.equal(seen.calls, 2, "named, then judged");
+    for (const prompt of seen.prompts) assert.match(prompt, /sandboxed\\?": false/);
+    assert.match(state.traces[1]!.stages.find((stage) => stage.stage === "capabilities")!.detail, /run-dev-tools→judge \[not sandboxed\]/);
+
+    // The same command in the sandbox keeps the table's allow, and no such note.
+    const live = reviewer(['{"labels":["run-dev-tools"]}']);
+    assert.equal(await interceptToolCall({ toolName: "bash", input: { command: "npm test" } }, ctxWith().ctx, state, live.complete), undefined);
+    assert.equal(live.seen.calls, 1);
+    assert.doesNotMatch(live.seen.prompts[0]!, /sandboxed/);
+  });
+
+  it("never allows a host fetch on the network allowlist, which does not bound it", async () => {
+    const { complete, seen } = reviewer(['{"labels":["network-fetch"]}', '{"decision":"ask","action":"downloads a file","risk":"unsandboxed"}']);
+    const result = await interceptToolCall({ toolName: "subagent_launch", input: launch({ commands: [{ command: "curl https://github.com/x" }] }) }, ctxWith(["Deny"]).ctx, railState(), complete);
+    assert.equal(result?.block, true);
+    assert.equal(seen.calls, 2);
+  });
+
+  it("asks about a child started outside the project, whose rail would take its write roots from there", async () => {
+    const outside = path.join(fixture.dir, "home");
+    mkdirSync(outside, { recursive: true });
+    const { complete, seen } = reviewer();
+    const denied = ctxWith(["Deny"]);
+    const result = await interceptToolCall({ toolName: "subagent_launch", input: launch({ cwd: outside }) }, denied.ctx, railState((c) => { c.filesystem.allowWrite = ["."]; }), complete);
+    assert.equal(result?.block, true);
+    assert.match(result!.reason, /at its working folder/);
+    assert.match(denied.prompts[0]!, /the child may write anywhere in it/);
+    assert.ok(denied.prompts[0]!.includes(outside));
+    assert.equal(seen.calls, 0);
+    assert.equal(await interceptToolCall({ toolName: "subagent_launch", input: launch({ cwd: outside }) }, ctxWith(["Allow"]).ctx, railState(), reviewer().complete), undefined);
   });
 
   it("blocks a launch whose output file the path policy denies", async () => {

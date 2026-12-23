@@ -30,6 +30,8 @@ import {
   editSessionDisposition,
   withSessionLayer,
 } from "../src/policy-store.ts";
+import type { CapabilityId } from "../src/capabilities.ts";
+import { containmentOf } from "../src/interceptor.ts";
 import { testConfig } from "./helpers.ts";
 
 describe("taxonomy", () => {
@@ -267,5 +269,41 @@ describe("capability registry", () => {
       ["read-project", "touches-customer-data"],
       "the hits happened, so they stay visible after the class is gone",
     );
+  });
+});
+
+describe("containment", () => {
+  const state = createCapabilityState();
+  const resolve = (config: ReturnType<typeof testConfig>, labels: CapabilityId[], containment?: "none" | "network") => resolveCapabilities(config, state, labels, containment);
+
+  it("allows a sandboxed fetch when the network allowlist is enforced", () => {
+    assert.equal(resolve(testConfig(), ["network-fetch"]).disposition, "judge");
+    const fetched = resolve(testConfig(), ["network-fetch"], "network");
+    assert.equal(fetched.disposition, "allow");
+    assert.equal(fetched.decidedBy.source, "network allowlist enforced");
+    assert.equal(resolve(testConfig(), ["network-fetch", "credentials"], "network").disposition, "judge", "credentials still go to the judge");
+    assert.equal(resolve(testConfig(), ["network-fetch", "off-machine-effects"], "network").disposition, "ask");
+  });
+
+  it("keeps a network-fetch row the user wrote", () => {
+    for (const disposition of ["judge", "ask", "deny"] as const) {
+      const config = mergeConfig(testConfig(), { dispositions: { "network-fetch": disposition } }, "/repo/.pi/rail.json");
+      assert.equal(resolve(config, ["network-fetch"], "network").disposition, disposition);
+    }
+  });
+
+  it("judges writes and tool runs that nothing sandboxes, and leaves reads alone", () => {
+    for (const id of ["run-dev-tools", "modify-project", "install-dependencies"] as const) assert.equal(resolve(testConfig(), [id], "none").disposition, "judge", id);
+    assert.equal(resolve(testConfig(), ["read-project"], "none").disposition, "allow");
+    assert.equal(resolve(testConfig(), ["off-machine-effects"], "none").disposition, "ask");
+  });
+
+  it("applies the network rule only while something enforces it", () => {
+    assert.equal(containmentOf("bash", testConfig(), true), "network");
+    assert.equal(containmentOf("bash", testConfig(), false), undefined);
+    assert.equal(containmentOf("bash", testConfig((c) => { c.network.enabled = false; }), true), undefined);
+    assert.equal(containmentOf("bash", testConfig((c) => { c.network.allowedDomains = ["*"]; }), true), undefined);
+    assert.equal(containmentOf("bash", testConfig(), true, true), "none");
+    assert.equal(containmentOf("write", testConfig(), true), undefined);
   });
 });

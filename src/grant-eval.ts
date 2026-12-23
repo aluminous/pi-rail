@@ -41,7 +41,7 @@ import type { ResolvedRailConfig } from "./config.ts";
 import { screenToolCall } from "./content-screen.ts";
 import { addTraceStage, type DecisionTrace, type DecisionTraceStage } from "./decision-trace.ts";
 import { INTERCEPTED_TOOLS } from "./intercepted-tools.ts";
-import { classifyCommand, classifyRead, planPathPolicy } from "./interceptor.ts";
+import { classifyCommand, classifyRead, containmentOf, planPathPolicy } from "./interceptor.ts";
 import {
   applyLayer,
   applyOpsInPlace,
@@ -262,7 +262,7 @@ export function dryRunAction(config: ResolvedRailConfig, action: DryRunAction, o
   const labels = [...new Set([...deterministic, ...(named ?? []), ...floor])];
   const extra = { labels, deterministicLabels: [...new Set(deterministic)], deterministic: named === undefined, needsNamer: needsNaming && classifierOn };
   if (labels.length === 0) return result("allow", "no-labels", extra);
-  const resolution = resolveCapabilities(config, capabilities, labels);
+  const resolution = resolveCapabilities(config, capabilities, labels, containmentOf(action.tool, config, enforcing));
   addTraceStage(trace, "capabilities", resolution.disposition, resolution.effective.map((entry) => `${entry.id}→${entry.disposition}`).join(", "));
   const grant = decidingGrant(config, resolution.decidedBy, segments);
   // An out-of-roots write's ask is the path dialog live; the outcome is still ask.

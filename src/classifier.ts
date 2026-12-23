@@ -430,9 +430,11 @@ export async function runNaming(params: {
   config: ResolvedRailConfig;
   toolName: string;
   input: unknown;
+  /** The command runs directly on the machine, outside the sandbox: the reviewer is told. */
+  unsandboxed?: boolean;
   sessionGuidance?: string[];
 }): Promise<NamerResult> {
-  const projection = projectForReview(params.toolName, params.input, params.io.cwd, params.config);
+  const projection = projectForReview(params.toolName, params.input, params.io.cwd, params.config, params.unsandboxed);
   // Rules-only classes are not the namer's vocabulary: absent from its prompt,
   // and a label naming one is dropped at parse like any unknown id.
   const registry = namerRegistry(capabilityRegistry(params.config));
@@ -461,10 +463,12 @@ export async function runJudging(params: {
   input: unknown;
   labels: CapabilityId[];
   authorizationEvidence?: string;
+  /** The command runs directly on the machine, outside the sandbox: the reviewer is told. */
+  unsandboxed?: boolean;
   sessionGuidance?: string[];
   recentGuardDecisions?: string[];
 }): Promise<JudgeResult> {
-  const projection = projectForReview(params.toolName, params.input, params.io.cwd, params.config);
+  const projection = projectForReview(params.toolName, params.input, params.io.cwd, params.config, params.unsandboxed);
   const registry = capabilityRegistry(params.config);
   const budget: RetryBudget = { attempts: 0, maxAttempts: 5 };
   const response = await completeText({
@@ -497,6 +501,8 @@ export async function nameToolCall(params: {
   completeFn?: CompleteFn;
   /** Usage of every call made, for pi's session cost (railUsageRecorder). */
   recordUsage?: UsageRecorder;
+  /** The command runs directly on the machine, outside the sandbox: the reviewer is told. */
+  unsandboxed?: boolean;
 }): Promise<NamerResult> {
   const model = resolveClassifierModel(params.ctx, params.config, params.state);
   if (!model) throw new ClassifierModelUnavailableError(`Classifier model not found: ${params.state.modelOverride ?? params.config.classifier.model}`);
@@ -506,6 +512,7 @@ export async function nameToolCall(params: {
     config: params.config,
     toolName: params.toolName,
     input: params.input,
+    unsandboxed: params.unsandboxed,
     sessionGuidance: params.state.sessionGuidance,
   });
 }
@@ -522,6 +529,8 @@ export async function judgeToolCall(params: {
   completeFn?: CompleteFn;
   /** Usage of every call made, for pi's session cost (railUsageRecorder). */
   recordUsage?: UsageRecorder;
+  /** The command runs directly on the machine, outside the sandbox: the reviewer is told. */
+  unsandboxed?: boolean;
 }): Promise<JudgeResult> {
   const model = resolveJudgeModel(params.ctx, params.config, params.state);
   if (!model) throw new ClassifierModelUnavailableError(`Judge model not found: ${judgeModelSpec(params.config, params.state)}`);
@@ -531,6 +540,7 @@ export async function judgeToolCall(params: {
     config: params.config,
     toolName: params.toolName,
     input: params.input,
+    unsandboxed: params.unsandboxed,
     labels: params.labels,
     authorizationEvidence: params.authorizationEvidence,
     sessionGuidance: params.state.sessionGuidance,

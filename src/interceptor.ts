@@ -11,6 +11,7 @@ import {
   recordCapabilityOutcome,
   recordScreenVerdict,
   resolveCapabilities,
+  type Containment,
   type CapabilityClass,
   type CapabilityId,
   type CapabilityOutcome,
@@ -516,6 +517,14 @@ export function sandboxEnforcing(state: RuntimeState, config: ResolvedRailConfig
   return config.filesystem.enabled && state.initialized && state.backend?.name === "seatbelt";
 }
 
+/** What bounds a bash command, for resolveCapabilities; undefined when neither rule applies. */
+export function containmentOf(toolName: string, config: ResolvedRailConfig, enforcing: boolean, unsandboxed = false): Containment | undefined {
+  if (toolName !== "bash") return undefined;
+  if (unsandboxed) return "none";
+  // "*" lets any host through, so the list bounds nothing.
+  return enforcing && config.network.enabled && !config.network.allowedDomains.includes("*") ? "network" : undefined;
+}
+
 /**
  * Commands whose every segment matches a rule — a user `commands.classify`
  * mapping, or an allowlist template — carry those rules' capability tags
@@ -669,6 +678,23 @@ async function reviewSubagentLaunch(
       return block(`${reason}. Do not work around the rail; ask the user.`);
     }
     const launch = parsed.launch;
+    // The child's rail takes its write roots from its cwd, so a child started
+    // in the home directory may write anywhere in it.
+    if (launch.cwd && !decidePathAccess(config, ctx.cwd, launch.cwd, "write").allowed) {
+      const trace: DecisionTrace = { at: Date.now(), toolName: SUBAGENT_LAUNCH_TOOL, action: `${SUBAGENT_LAUNCH_TOOL} (${describeLaunch(launch)}) · working folder: ${launch.cwd}`, final: "allowed", stages: [] };
+      const result = await enforceCapabilities({
+        event: { toolName: SUBAGENT_LAUNCH_TOOL, input: { path: launch.cwd } },
+        ctx, state, config, trace, completeFn,
+        labels: ["modify-system"],
+        named: undefined, namerLatencyMs: undefined, namerModel: undefined, screen: undefined, pathApproval: undefined,
+        reviewed: false,
+        review: { unsandboxed: true, preamble: launchPreamble(launch, "working folder, outside this project: the child may write anywhere in it") },
+      });
+      if (result) trace.final = "blocked";
+      recordDecisionTrace(state, trace);
+      addTraceStage(summary, "subagent-launch", result ? "block" : "allow", `working folder: ${launch.cwd}`);
+      if (result) return block(`subagent_launch blocked (${describeLaunch(launch)}) at its working folder \`${launch.cwd}\`: ${result.reason}`);
+    }
     if (launch.commands.length === 0 && !launch.output) {
       addTraceStage(summary, "subagent-launch", "allow", "no host commands and no output file: only the child starts, under its own rail");
       return;
@@ -788,7 +814,7 @@ async function runInterceptStages(
     namerModel = describeModel(() => resolveClassifierModel(ctx, config, state.classifier));
     try {
       named = await withWorkingMessage(ctx, "Classifying...", () =>
-        nameToolCall({ ctx, config, state: state.classifier, toolName: event.toolName, input: event.input, completeFn, recordUsage: railUsageRecorder(state, "namer") }),
+        nameToolCall({ ctx, config, state: state.classifier, toolName: event.toolName, input: event.input, completeFn, recordUsage: railUsageRecorder(state, "namer"), unsandboxed: review?.unsandboxed }),
       );
       namerLatencyMs = Math.round(performance.now() - startedAt);
       recordModelCall(state, { role: "namer", model: namerModel, latencyMs: namerLatencyMs, usage: named.tokenUsage });
@@ -943,7 +969,8 @@ interface FinishResult {
 /** Stage 3: the disposition table decides, with the judge as the delegated reviewer for `judge` classes. */
 async function enforceCapabilities(params: EnforceParams): Promise<ToolCallBlock | undefined> {
   const { ctx, state, config, trace, event } = params;
-  const resolution = resolveCapabilities(config, state.capabilities, params.labels);
+  const containment = containmentOf(event.toolName, config, sandboxEnforcing(state, config), params.review?.unsandboxed);
+  const resolution = resolveCapabilities(config, state.capabilities, params.labels, containment);
   // The named grant behind the deciding label: /rail explain names it, and the
   // review records carry it so the grants view can count what each decided.
   const grant = decidingGrant(config, resolution.decidedBy, params.segments);
@@ -1190,6 +1217,7 @@ async function runJudgeStage(
         recentGuardDecisions: recentDecisionsForJudge(state),
         completeFn: params.completeFn,
         recordUsage: railUsageRecorder(state, "judge"),
+        unsandboxed: params.review?.unsandboxed,
       }),
     );
     const latencyMs = Math.round(performance.now() - startedAt);

@@ -257,7 +257,7 @@ describe("replayRecord", () => {
   });
 
   it("reuses the recorded namer labels when no rule labels it and the taxonomy is unchanged", () => {
-    const rec = record({ tool: "bash", input: { command: "curl https://example.com" }, labels: ["network-fetch"], namerLabels: ["network-fetch"], resolvedDisposition: "judge", outcome: "allow" });
+    const rec = record({ tool: "bash", input: { command: "curl https://example.com" }, labels: ["network-fetch"], namerLabels: ["network-fetch"], resolvedDisposition: "allow", outcome: "allow" });
     const result = replayRecord(rec, before, afterGrant);
     assert.equal(result.status, "unchanged");
     assert.deepEqual(result.labels, ["network-fetch"]);
@@ -267,7 +267,7 @@ describe("replayRecord", () => {
   });
 
   it("is indeterminate when the candidate changes a definition the namer reads", () => {
-    const rec = record({ tool: "bash", input: { command: "curl https://example.com" }, labels: ["network-fetch"], namerLabels: ["network-fetch"], resolvedDisposition: "judge", outcome: "allow" });
+    const rec = record({ tool: "bash", input: { command: "curl https://example.com" }, labels: ["network-fetch"], namerLabels: ["network-fetch"], resolvedDisposition: "allow", outcome: "allow" });
     const reworded = withGrant(before, grant("d", [{ op: "set-definition", capability: "network-fetch", definition: "Anything on the network." }]));
     const result = replayRecord(rec, before, reworded);
     assert.equal(result.status, "indeterminate");
@@ -343,6 +343,14 @@ describe("replayRecord", () => {
 // ── corpusDiff ───────────────────────────────────────────────────────────────
 
 describe("corpusDiff", () => {
+  it("does not credit a grant with fetches the network allowlist already allows", () => {
+    // Recorded before that rule: judged, asked about and denied.
+    const rec = record({ tool: "bash", input: { command: "curl https://example.com" }, labels: ["network-fetch"], namerLabels: ["network-fetch"], resolvedDisposition: "judge", outcome: "deny", userAnswer: "denied" });
+    const diff = corpusDiff([rec], classifierOn(), withGrant(classifierOn(), WORKTREE_GRANT));
+    assert.equal(diff.unchanged, 1);
+    assert.deepEqual(diff.deniedBecomeAllow, []);
+  });
+
   const before = classifierOn();
   const afterGrant = withGrant(before, WORKTREE_GRANT);
 

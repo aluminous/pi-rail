@@ -13,7 +13,7 @@ import { loadConfig, type ResolvedRailConfig } from "../config.ts";
 import { commandRulesOf, effectiveDispositionLabel } from "../policy-store.ts";
 import { screenToolCall } from "../content-screen.ts";
 import { INTERCEPTED_TOOLS } from "../intercepted-tools.ts";
-import { exemptReadCallReason } from "../interceptor.ts";
+import { containmentOf, exemptReadCallReason, sandboxEnforcing } from "../interceptor.ts";
 import { showRailView } from "../live-view.ts";
 import { decidePathAccess, denyReadMatch, type AccessKind } from "../policy.ts";
 import { recentEvents, syncCapabilityPreset, type RuntimeState } from "../state.ts";
@@ -98,7 +98,7 @@ export function createRailTest(deps: RailTestDeps) {
     plan: NamingPlan,
   ): Promise<{ lines: string[]; verdict?: string }> {
     if (labels.length === 0) return { lines: ["  no capability labels — nothing for the table to decide"] };
-    const resolution = resolveCapabilities(config, state.capabilities, labels);
+    const resolution = resolveCapabilities(config, state.capabilities, labels, containmentOf(plan.toolName, config, sandboxEnforcing(state, config)));
     const lines = [
       ...resolution.effective.map((entry) => `  ${entry.id} → ${entry.disposition} [${scopeLabel(entry)}]`),
       `  severity-max ⇒ ${resolution.disposition} · decided by ${resolution.decidedBy.id} (${capabilityName(resolution.decidedBy.id)})`,
@@ -229,7 +229,7 @@ export function createRailTest(deps: RailTestDeps) {
   async function testCommand(ctx: ExtensionContext, config: ResolvedRailConfig, command: string): Promise<string[]> {
     const lines: string[] = [];
     const match = explainCommandMatch(command, commandRulesOf(config, (capability) => getEffectiveDisposition(config, state.capabilities, capability).disposition));
-    const enforcing = config.filesystem.enabled && state.initialized && state.backend?.name === "seatbelt";
+    const enforcing = sandboxEnforcing(state, config);
     // What the matched rules would resolve to, which is what decides whether
     // the deterministic verdict stands on its own or needs the sandbox.
     const matchedLabels = matchedCapabilities(match);

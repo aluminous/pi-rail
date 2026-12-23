@@ -369,6 +369,7 @@ function effectiveOf(config: ResolvedRailConfig | undefined, state: RuntimeState
 export function describeDispositionSource(effective: EffectiveDisposition): string {
   if (effective.scope === "default") return "built-in default";
   if (effective.scope === "preset") return `${effective.source} preset`;
+  if (effective.scope === "containment") return effective.source!;
   const provenance = effective.provenance;
   const label = provenanceLabel(provenance);
   if (effective.scope === "session") return label === "session" ? "this session" : `session grant ${provenance?.grantId}`;

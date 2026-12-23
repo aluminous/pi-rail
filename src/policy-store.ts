@@ -1338,6 +1338,7 @@ export function provenanceLabel(provenance: Provenance | undefined): string {
 /** Where an effective disposition came from, in provenance-label form; a preset reads "read-only preset". */
 export function effectiveDispositionLabel(entry: EffectiveDisposition): string {
   if (entry.scope === "preset") return `${entry.source} preset`;
+  if (entry.scope === "containment") return entry.source!;
   if (entry.scope === "default") return "default";
   return provenanceLabel(entry.provenance);
 }

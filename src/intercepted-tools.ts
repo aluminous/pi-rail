@@ -64,6 +64,11 @@ export const INTERCEPTED_TOOLS: Record<string, InterceptedToolSpec> = {
       return { path: input.path, contentLength: content.length, contentPrefix: textPrefix(content, 1000) };
     },
   },
+  // Reviewed by its own path (reviewSubagentLaunch); here for its projection.
+  subagent_launch: {
+    access: [],
+    project: (input) => ({ path: input.path }),
+  },
   edit: {
     access: ["read", "write"],
     path: pathParam,

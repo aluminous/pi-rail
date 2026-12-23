@@ -373,7 +373,7 @@ export function capabilityRegistryIds(registry: CapabilityClass[]): Set<string> 
   return new Set(registry.map((entry) => entry.id));
 }
 
-export type DispositionScope = "default" | "config" | "session" | "preset";
+export type DispositionScope = "default" | "config" | "session" | "preset" | "containment";
 
 export interface EffectiveDisposition {
   id: CapabilityId;
@@ -382,7 +382,7 @@ export interface EffectiveDisposition {
   scope: DispositionScope;
   /** The layer and grant that set the row, for scopes "config" and "session" (see provenanceLabel). */
   provenance?: Provenance;
-  /** For scope "preset": the preset name. */
+  /** For scope "preset": the preset name. For "containment": why the row moved. */
   source?: string;
 }
 
@@ -439,14 +439,41 @@ export interface CapabilityResolution {
   decidedBy: EffectiveDisposition;
 }
 
+/**
+ * What bounds the action while it runs, when that changes a verdict:
+ * "none" for a host command nothing sandboxes, "network" for a sandboxed
+ * command whose network allowlist is enforced.
+ */
+export type Containment = "none" | "network";
+
+/** Classes whose `allow` counts on the sandbox bounding what the command writes. */
+const NEEDS_SANDBOX: BuiltinCapabilityId[] = ["run-dev-tools", "modify-project", "install-dependencies"];
+
+/**
+ * Moves a row by what contains the action. An allow that counts on the
+ * sandbox becomes a judge review without one. A fetch is allowed when the
+ * network allowlist already limits it to hosts the user trusts; that applies
+ * to the built-in default only, so a `judge` the user wrote stays.
+ */
+function applyContainment(config: ResolvedRailConfig | undefined, entry: EffectiveDisposition, containment: Containment | undefined): EffectiveDisposition {
+  if (containment === "none" && entry.disposition === "allow" && presetDenies({ deny: NEEDS_SANDBOX }, config, entry.id)) {
+    return { ...entry, disposition: "judge", scope: "containment", source: "not sandboxed" };
+  }
+  if (containment === "network" && entry.id === "network-fetch" && entry.disposition === "judge" && entry.scope === "default") {
+    return { ...entry, disposition: "allow", scope: "containment", source: "network allowlist enforced" };
+  }
+  return entry;
+}
+
 /** Severity-max resolution across an action's labels. An empty label set resolves as `unclassified`. */
 export function resolveCapabilities(
   config: ResolvedRailConfig | undefined,
   state: CapabilityState | undefined,
   labels: CapabilityId[],
+  containment?: Containment,
 ): CapabilityResolution {
   const ids = labels.length > 0 ? labels : (["unclassified"] as CapabilityId[]);
-  const effective = ids.map((id) => getEffectiveDisposition(config, state, id));
+  const effective = ids.map((id) => applyContainment(config, getEffectiveDisposition(config, state, id), containment));
   const disposition = strictestDisposition(effective.map((entry) => entry.disposition));
   const decidedBy = effective.find((entry) => entry.disposition === disposition) ?? effective[0]!;
   return { labels: ids, effective, disposition, decidedBy };
