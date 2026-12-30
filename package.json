@@ -40,7 +40,7 @@
     ]
   },
   "dependencies": {
-    "@anthropic-ai/sandbox-runtime": "^0.0.61"
+    "@anthropic-ai/sandbox-runtime": "^0.0.84"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",

@@ -159,6 +159,11 @@ describe("session grants re-point the live Seatbelt profile", () => {
     const read = await bash(`cat '${secret}'`);
     assert.notEqual(read.code, 0);
     assert.match(read.out, /Operation not permitted/);
+    // Renaming a denied path must not carry it out from under its deny.
+    const moved = path.join(cwd, "moved");
+    const renamed = await bash(`mv '${secretDir}' '${moved}'; cat '${moved}/token.txt'`);
+    assert.notEqual(renamed.code, 0);
+    assert.doesNotMatch(renamed.out, /SECRET/);
     const write = await bash(`echo x > '${guarded}'`);
     assert.notEqual(write.code, 0);
     assert.match(write.out, /Operation not permitted/);

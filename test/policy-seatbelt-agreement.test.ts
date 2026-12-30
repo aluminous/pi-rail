@@ -157,6 +157,15 @@ describe("keychain reads", () => {
   const runtimeAllowRead = (config = testConfig()) =>
     (getSeatbeltRuntimeConfig(config, cwd).filesystem as { allowRead?: string[] }).allowRead ?? [];
 
+  it("keeps the keychain out of the credential denies, which beat allowRead", () => {
+    const denied = (config = testConfig()) => (getSeatbeltRuntimeConfig(config, cwd).credentials!.files ?? []).map((file) => file.path);
+    assert.ok(!denied().includes(keychainDir));
+    assert.ok(denied().includes(path.join(fakeHome, ".ssh")));
+    // A keychain deny the user wrote still holds for bash.
+    const own = mergeConfig(testConfig(), { filesystem: { denyRead: ["~/Library/Keychains"] } }, "/cfg.json");
+    assert.ok(denied(own).includes(keychainDir));
+  });
+
   it("re-allows the keychain stores in the seatbelt read rules", () => {
     const allowRead = runtimeAllowRead();
     for (const store of [keychainDir, "/Library/Keychains", "/System/Library/Keychains"]) {

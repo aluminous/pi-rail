@@ -175,7 +175,8 @@ export function getSeatbeltRuntimeConfig(config: ResolvedRailConfig, cwd = proce
   };
 
   const credentials = {
-    files: denyRead.map((filePath) => ({ path: filePath, mode: "deny" as const })),
+    // A credential deny beats allowRead, so the keychain entries stay out of it.
+    files: denyRead.filter((filePath) => !keychainPaths.includes(filePath)).map((filePath) => ({ path: filePath, mode: "deny" as const })),
     envVars: config.environment.unset
       .filter((name) => !name.includes("*"))
       .map((name) => ({ name, mode: "deny" as const })),
@@ -197,7 +198,7 @@ export function getSeatbeltRuntimeConfig(config: ResolvedRailConfig, cwd = proce
  *
  * wrapWithSandboxArgv returns an `env` meant to be spawned as-is, and it is
  * built from the HOST process.env, not from anything the caller passed in. On
- * macOS and Linux (sandbox-runtime 0.0.61) it is process.env unchanged — the
+ * macOS and Linux (sandbox-runtime 0.0.84) it is process.env unchanged — the
  * proxy plumbing (HTTP(S)_PROXY, ALL_PROXY, NO_PROXY and their lowercase
  * forms, GIT_SSH_COMMAND, TMPDIR, SANDBOX_RUNTIME, the CA trust vars under TLS
  * termination) is baked into the wrapped command as `env -u … VAR=…
@@ -307,7 +308,8 @@ export class SeatbeltBackend implements RailBackend {
 
   /**
    * Re-points the live profile (RailBackend.applyPolicy). Verified on macOS
-   * against sandbox-runtime 0.0.61 (GRANTS_PLAN phase 4): every wrap compiles
+   * against sandbox-runtime 0.0.61 (GRANTS_PLAN phase 4), and unchanged in the
+   * source of 0.0.84: every wrap compiles
    * the Seatbelt profile from this instance's lease (passed as the per-call
    * customConfig, see sandbox-host.ts), and the proxy reads the module
    * config's network.allowedDomains / deniedDomains per connection, so after

@@ -1092,6 +1092,10 @@ deny-all entry silently vetoes the allowlist itself. `deniedDomains` is for
 carving explicit exceptions out of an allowed wildcard — for example allowing
 `*.github.com` while denying `gist.github.com`.
 
+An allowed name that resolves to this machine is refused, so a dev name such
+as `myapp.test` in `/etc/hosts` needs its address in `allowedDomains` too:
+`["myapp.test", "127.0.0.1:3000"]`. `localhost` itself needs no address.
+
 ## Environment scrubbing
 
 Sandboxed commands (agent `bash`, and your `!` / `!!` commands) are spawned
